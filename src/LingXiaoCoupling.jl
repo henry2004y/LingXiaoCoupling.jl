@@ -10,8 +10,8 @@ using LingXiaoAMReX: cell_center, n_levels
 using LingXiaoBase: AbstractGeoShape, AbstractPlasmaSimulation, Bit, contains_point
 import LingXiaoBase: grid, simulation_step, simulation_time, step!, units
 using LingXiaoFluid: AbstractSingleFluidMhd, FluidSolver, HlldFlux, Mc3Limiter, McLimiter, MhdEq,
-    MhdPhysics, NormalizedUnits, RusanovFlux, advance!, average_down!, fill_ghost_cells!,
-    regrid!
+    MhdPhysics, MinmodLimiter, NormalizedUnits, RusanovFlux, advance!, average_down!,
+    fill_ghost_cells!, regrid!
 import LingXiaoFluid: extract_pic_coupling_state!, inject_pic_feedback!, mark_pic_region!
 using LingXiaoPIC: FieldBCConfig, GridConfig, HybridSimulation, HybridSolverConfig, PICGrid,
     ParticleBCConfig, SpeciesConfig, allocate_cell_mf, allocate_node_mf,
@@ -600,10 +600,11 @@ export step!, get_timer, reset_timer!, print_timer
 @setup_workload begin
     @compile_workload begin
         PhysT = typeof(MhdPhysics(MhdEq))
-        for LimT in (McLimiter, Mc3Limiter), FlxT in (HlldFlux, RusanovFlux)
+        for LimT in (MinmodLimiter, McLimiter, Mc3Limiter), FlxT in (HlldFlux, RusanovFlux)
             FS = FluidSolver{MhdEq, LimT, FlxT, PhysT, NormalizedUnits, Nothing}
             SimT = CoupledMhdPicSimulation{MhdEq, FS}
             precompile(CoupledMhdPicSimulation, (FS, Vector{SpeciesConfig}))
+            precompile(Core.kwcall, (NamedTuple{(:pic_shapes,), Tuple{Vector{AbstractGeoShape}}}, Type{CoupledMhdPicSimulation}, FS, Vector{SpeciesConfig}))
             precompile(mark_pic_region!, (SimT,))
             precompile(extract_pic_coupling_state!, (SimT, Int))
             precompile(inject_pic_feedback!, (SimT, Int))
