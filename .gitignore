@@ -1,0 +1,8 @@
+Manifest.toml
+LocalPreferences.toml
+*.cov
+*.mem
+*.jl.*.cov
+/docs/build/
+plt_*
+*.out
