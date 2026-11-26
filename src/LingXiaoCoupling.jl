@@ -9,8 +9,9 @@ using AMReX: AMReX
 using LingXiaoAMReX: cell_center, n_levels
 using LingXiaoBase: AbstractGeoShape, AbstractPlasmaSimulation, Bit, contains_point
 import LingXiaoBase: grid, simulation_step, simulation_time, step!, units
-using LingXiaoFluid: AbstractSingleFluidMhd, FluidSolver, advance!, average_down!,
-    fill_ghost_cells!, regrid!
+using LingXiaoFluid: AbstractSingleFluidMhd, FluidSolver, HlldFlux, Mc3Limiter, McLimiter, MhdEq,
+    MhdPhysics, NormalizedUnits, RusanovFlux, advance!, average_down!, fill_ghost_cells!,
+    regrid!
 import LingXiaoFluid: extract_pic_coupling_state!, inject_pic_feedback!, mark_pic_region!
 using LingXiaoPIC: FieldBCConfig, GridConfig, HybridSimulation, HybridSolverConfig, PICGrid,
     ParticleBCConfig, SpeciesConfig, allocate_cell_mf, allocate_node_mf,
@@ -20,6 +21,7 @@ using LingXiaoPIC: FieldBCConfig, GridConfig, HybridSimulation, HybridSolverConf
     nHybridMomentsComps, nMoments, polytropic_closure, rebuild_status_masks!,
     step_hybrid!, sum_all_species_moments!
 using LingXiaoPhysics: BoxShape, SphereShape
+using PrecompileTools: @compile_workload, @setup_workload
 using TimerOutputs: TimerOutput, @timeit
 import TimerOutputs: get_timer, print_timer, reset_timer!
 
@@ -594,5 +596,22 @@ export CoupledMhdPicSimulation
 export mark_pic_region!, extract_pic_coupling_state!, inject_pic_feedback!
 export sync_fluid_to_pic!, sync_pic_to_fluid!, regrid_coupled!
 export step!, get_timer, reset_timer!, print_timer
+
+@setup_workload begin
+    @compile_workload begin
+        PhysT = typeof(MhdPhysics(MhdEq))
+        for LimT in (McLimiter, Mc3Limiter), FlxT in (HlldFlux, RusanovFlux)
+            FS = FluidSolver{MhdEq, LimT, FlxT, PhysT, NormalizedUnits, Nothing}
+            SimT = CoupledMhdPicSimulation{MhdEq, FS}
+            precompile(CoupledMhdPicSimulation, (FS, Vector{SpeciesConfig}))
+            precompile(mark_pic_region!, (SimT,))
+            precompile(extract_pic_coupling_state!, (SimT, Int))
+            precompile(inject_pic_feedback!, (SimT, Int))
+            precompile(sync_fluid_to_pic!, (SimT,))
+            precompile(sync_pic_to_fluid!, (SimT,))
+            precompile(step!, (SimT, Float64))
+        end
+    end
+end
 
 end # module LingXiaoCoupling
