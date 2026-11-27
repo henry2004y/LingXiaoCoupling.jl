@@ -5,8 +5,7 @@ Shared-`AMReX.AmrCore` MHD-AEPIC coupling layer uniting `LingXiaoFluid` and `Lin
 """
 module LingXiaoCoupling
 
-using AMReX: AMReX
-using LingXiaoAMReX: cell_center, n_levels
+using AMReX: AMReX, cell_center, n_levels
 using LingXiaoBase: AbstractGeoShape, AbstractPlasmaSimulation, Bit, contains_point, in_expanded_buffer
 import LingXiaoBase: grid, simulation_step, simulation_time, step!, units
 using LingXiaoFluid: AbstractSingleFluidMhd, FluidSolver, HlldFlux, Mc3Limiter, McLimiter, MhdEq,
