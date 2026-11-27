@@ -7,7 +7,7 @@ module LingXiaoCoupling
 
 using AMReX: AMReX
 using LingXiaoAMReX: cell_center, n_levels
-using LingXiaoBase: AbstractGeoShape, AbstractPlasmaSimulation, Bit, contains_point
+using LingXiaoBase: AbstractGeoShape, AbstractPlasmaSimulation, Bit, BoxShape, SphereShape, contains_point
 import LingXiaoBase: grid, simulation_step, simulation_time, step!, units
 using LingXiaoFluid: AbstractSingleFluidMhd, FluidSolver, HlldFlux, Mc3Limiter, McLimiter, MhdEq,
     MhdPhysics, MinmodLimiter, NormalizedUnits, RusanovFlux, advance!, average_down!,
@@ -20,7 +20,6 @@ using LingXiaoPIC: FieldBCConfig, GridConfig, HybridSimulation, HybridSolverConf
     iPyy_, iPzz_, iRho_, iUx_, iUy_, iUz_, init_particles_maxwellian!,
     nHybridMomentsComps, nMoments, polytropic_closure, rebuild_status_masks!,
     step_hybrid!, sum_all_species_moments!
-using LingXiaoPhysics: BoxShape, SphereShape
 using PrecompileTools: @compile_workload, @setup_workload
 using TimerOutputs: TimerOutput, @timeit
 import TimerOutputs: get_timer, print_timer, reset_timer!

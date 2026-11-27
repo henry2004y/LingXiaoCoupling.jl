@@ -1,11 +1,10 @@
 using AMReX: AMReX
-using LingXiaoBase: AbstractGeoShape, Bit, grid, simulation_step, simulation_time, units
+using LingXiaoBase: AbstractGeoShape, Bit, BoxShape, SphereShape, grid, simulation_step, simulation_time, units
 using LingXiaoCoupling
 using LingXiaoFluid: AmrConfig, BCConfig, BC_PERIODIC, FLUX_RUSANOV,
     FluidGrid, FluidSolver, GridConfig, LIMITER_MINMOD, MhdEq, MhdPhysics, SolverConfig,
     init_state!, n_levels
 using LingXiaoPIC: SpeciesConfig
-using LingXiaoPhysics: BoxShape, SphereShape
 using LingXiaoTest: run_hygiene_checks, verify_api_coverage
 using StaticArrays: SVector
 using Test: @test, @testset
