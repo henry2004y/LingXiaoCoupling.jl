@@ -7,7 +7,7 @@ module LingXiaoCoupling
 
 using AMReX: AMReX
 using LingXiaoAMReX: cell_center, n_levels
-using LingXiaoBase: AbstractGeoShape, AbstractPlasmaSimulation, Bit, BoxShape, SphereShape, contains_point
+using LingXiaoBase: AbstractGeoShape, AbstractPlasmaSimulation, Bit, contains_point, in_expanded_buffer
 import LingXiaoBase: grid, simulation_step, simulation_time, step!, units
 using LingXiaoFluid: AbstractSingleFluidMhd, FluidSolver, HlldFlux, Mc3Limiter, McLimiter, MhdEq,
     MhdPhysics, MinmodLimiter, NormalizedUnits, RusanovFlux, advance!, average_down!,
@@ -142,34 +142,6 @@ end
 @inline print_timer(io::IO, sim::CoupledMhdPicSimulation; kwargs...) =
     print_timer(io, sim.timer; kwargs...)
 
-@inline function _in_expanded_buffer(
-        sh::BoxShape, xc::Float64, yc::Float64, zc::Float64, ndim::Int, buf::Float64,
-    )::Bool
-    lo = sh.lo
-    hi = sh.hi
-    in_x = (xc >= lo[1] - buf) && (xc <= hi[1] + buf)
-    in_y = ndim < 2 || ((yc >= lo[2] - buf) && (yc <= hi[2] + buf))
-    in_z = ndim < 3 || ((zc >= lo[3] - buf) && (zc <= hi[3] + buf))
-    return in_x && in_y && in_z
-end
-
-@inline function _in_expanded_buffer(
-        sh::SphereShape, xc::Float64, yc::Float64, zc::Float64, ndim::Int, buf::Float64,
-    )::Bool
-    c = sh.center
-    dx = xc - c[1]
-    dy = ndim >= 2 ? (yc - c[2]) : 0.0
-    dz = ndim >= 3 ? (zc - c[3]) : 0.0
-    r_exp = sh.radius + buf
-    return (dx * dx + dy * dy + dz * dz) <= r_exp * r_exp
-end
-
-@inline function _in_expanded_buffer(
-        sh::AbstractGeoShape, xc::Float64, yc::Float64, zc::Float64, ndim::Int, ::Float64,
-    )::Bool
-    return contains_point(sh, xc, yc, zc, ndim)
-end
-
 function _mark_status_mf!(
         cs::AMReX.JliMultiFab, geom::AMReX.JlGeometry,
         plo::NTuple{3, Float64}, dx::NTuple{3, Float64}, ndim::Int,
@@ -191,7 +163,7 @@ function _mark_status_mf!(
                 s = Bit.set_pic_active(s)
             elseif buf > 0.0
                 for sh in shapes
-                    if _in_expanded_buffer(sh, xc, yc, zc, ndim, buf)
+                    if in_expanded_buffer(sh, xc, yc, zc, buf, ndim)
                         s = Bit.set_pic_buffer(s)
                         break
                     end
@@ -209,8 +181,8 @@ end
 
 Synchronize `Bit.iPicActive_` and `Bit.iPicBuffer_` cell status bits across all AMR
 levels of both `coupled.fluid.grid.cell_status` and `coupled.pic.grid.cell_status`.
-Supports arbitrary `AbstractGeoShape` active regions and `BoxShape`/`SphereShape`
-expanded buffer shells of width `coupled.buffer_width`.
+Supports arbitrary `AbstractGeoShape` active regions and expanded buffer shells of width
+`coupled.buffer_width` via `LingXiaoBase.in_expanded_buffer`.
 """
 function mark_pic_region!(coupled::CoupledMhdPicSimulation)
     fgrid = coupled.fluid.grid
