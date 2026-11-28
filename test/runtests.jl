@@ -7,14 +7,14 @@ using LingXiaoFluid: AmrConfig, BCConfig, BC_PERIODIC, FLUX_RUSANOV,
 using LingXiaoPIC: SpeciesConfig
 using LingXiaoTest: run_hygiene_checks, verify_api_coverage
 using StaticArrays: SVector
-using Test: @test, @testset
+using Test: @inferred, @test, @testset, @test_throws
 
 function _make_coupled_sim(;
         max_level::Int = 0,
         n_cells::NTuple{3, Int} = (16, 16, 1),
         max_grid_size::Int = 8,
         feedback_alpha::Float64 = 0.5,
-        pic_shapes::Vector{AbstractGeoShape} = AbstractGeoShape[BoxShape((0.25, 0.25, -1.0), (0.75, 0.75, 2.0))],
+        pic_shapes = (BoxShape((0.25, 0.25, -1.0), (0.75, 0.75, 2.0)),),
         refine_shapes::Vector{AbstractGeoShape} = max_level > 0 ? AbstractGeoShape[BoxShape((0.25, 0.25, -1.0), (0.75, 0.75, 2.0))] : AbstractGeoShape[],
         buffer_width::Float64 = 0.125,
     )
@@ -111,10 +111,24 @@ end
                     buffer_width = 0.125,
                 )
                 @test coupled.fluid.grid.amr === coupled.pic.grid.amr
+                @test shared_amr(coupled) === coupled.fluid.grid.amr
+                @test verify_shared_grid(coupled.fluid.grid, coupled.pic.grid)
+                @test primary_solver(coupled) === coupled.fluid
+                @test secondary_solver(coupled) === coupled.pic
+                @test coupling_region(coupled) === coupled.region
+                @test coupled.pic_shapes === coupled.region.shapes
+                @test coupled.buffer_width == 0.125
                 @test grid(coupled) === coupled.fluid.grid
                 @test units(coupled) === coupled.fluid.units
                 @test simulation_step(coupled) == 0
                 @test simulation_time(coupled) == 0.0
+
+                r_empty = CouplingRegion(; buffer_width = 0.25)
+                @test r_empty.shapes === () && r_empty.buffer_width == 0.25
+                r_single = CouplingRegion(SphereShape((0.0, 0.0, 0.0), 1.0); buffer_width = 0.1)
+                @test length(r_single.shapes) == 1 && r_single.buffer_width == 0.1
+                r_vec = CouplingRegion(AbstractGeoShape[BoxShape((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))]; buffer_width = 0.2)
+                @test isconcretetype(typeof(r_vec)) && r_vec.buffer_width == 0.2
 
                 n_active_f = 0
                 n_buf_f = 0
@@ -204,6 +218,40 @@ end
                 step!(coupled_amr, 0.001)
                 @test simulation_step(coupled_amr) == 2
                 @test Int(AMReX.total_number_of_particles(coupled_amr.pic.species[1].pc)) == np_before
+            end
+
+            @testset "Type Stability, couple! Dispatch & Zero/Minimal Allocations" begin
+                coupled_perf = _make_coupled_sim(;
+                    max_level = 1,
+                    pic_shapes = [
+                        BoxShape((0.25, 0.25, -1.0), (0.5, 0.5, 2.0)),
+                        SphereShape((0.75, 0.75, 0.5), 0.125),
+                    ],
+                    buffer_width = 0.125,
+                    feedback_alpha = 0.5,
+                )
+                @test coupled_perf isa AbstractSharedGridCoupling
+
+                # Warmup all entry points
+                mark_pic_region!(coupled_perf)
+                extract_pic_coupling_state!(coupled_perf, 0)
+                inject_pic_feedback!(coupled_perf, 0)
+                couple!(coupled_perf, :fluid_to_pic; overwrite_all = false)
+                couple!(coupled_perf, :pic_to_fluid; alpha = 0.5)
+                couple!(coupled_perf, :both; overwrite_all = false, alpha = 0.5)
+                step!(coupled_perf, 0.001)
+
+                @test @inferred(mark_pic_region!(coupled_perf)) === coupled_perf
+                @test @inferred(sync_fluid_to_pic!(coupled_perf; overwrite_all = false)) === coupled_perf
+                @test @inferred(sync_pic_to_fluid!(coupled_perf; alpha = 0.5)) === coupled_perf
+                @test @inferred(step!(coupled_perf, 0.001)) == 0.001
+                @test_throws ArgumentError couple!(coupled_perf, :invalid)
+
+                @test (@allocated mark_pic_region!(coupled_perf)) == 0
+                @test (@allocated extract_pic_coupling_state!(coupled_perf, 0)) == 0
+                @test (@allocated inject_pic_feedback!(coupled_perf, 0)) == 0
+                @test (@allocated sync_pic_to_fluid!(coupled_perf; alpha = 0.5)) == 0
+                @test (@allocated sync_fluid_to_pic!(coupled_perf; overwrite_all = false)) <= 512
             end
         end
     finally
