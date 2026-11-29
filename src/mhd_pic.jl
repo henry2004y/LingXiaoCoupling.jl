@@ -95,8 +95,8 @@ end
 """
     CoupledMhdPicSimulation{Eq<:AbstractEquation, FS<:FluidSolver{Eq}, PS, S<:Tuple} <: AbstractSharedGridCoupling
 
-Shared-`AMReX.AmrCore` coupled fluid + Hybrid-PIC simulation holding a [`FluidSolver`](@ref)
-and a [`HybridSimulation`](@ref) on the identical underlying C++ `AMReX.AmrCore` mesh hierarchy.
+Shared-`AMReX.AmrCore` coupled fluid + Hybrid-PIC simulation holding a `FluidSolver`
+and a `HybridSimulation` on the identical underlying C++ `AMReX.AmrCore` mesh hierarchy.
 """
 mutable struct CoupledMhdPicSimulation{
         Eq <: AbstractEquation,
