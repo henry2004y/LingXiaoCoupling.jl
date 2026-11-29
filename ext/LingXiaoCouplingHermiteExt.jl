@@ -165,7 +165,7 @@ function _auto_hermite_species(
     AMReX.each_fab(src) do _, vbx, u1a
         rx, ry, rz = AMReX.bounds(vbx)
         @inbounds for k in rz, j in ry, i in rx
-            rho_M, _, _, _, p_M, pe_M = _mhd_bulk_state(u1a, u1a, i, j, k, 1.0, false, Eq)
+            rho_M, _, _, _, _, _, _, p_M, pe_M = _mhd_bulk_state(u1a, u1a, i, j, k, 1.0, false, Eq)
             rho_H = max(1.0e-30, rho_M * s_rho)
             n_H = rho_H / mp1
             pi_H = max(1.0e-12, _mhd_pi_value(p_M, Eq, te_ti) * s_P)
@@ -283,7 +283,7 @@ end
         t_frac::Float64, has_snap::Bool, has_fb0::Bool,
         bridge::UnitBridge, ::Type{Eq},
     ) where {Eq <: Union{AbstractSingleFluidMhd, MultiIonEq}}
-    _, ux_M, uy_M, uz_M, _, _ = _mhd_bulk_state(u0_a, u1_a, i, j, k, t_frac, has_snap, Eq)
+    _, ux_M, uy_M, uz_M, _, _, _, _, _ = _mhd_bulk_state(u0_a, u1_a, i, j, k, t_frac, has_snap, Eq)
     bx_M = _mhd_val(u0_a, u1_a, i, j, k, iBx(Eq), t_frac, has_snap)
     by_M = _mhd_val(u0_a, u1_a, i, j, k, iBy(Eq), t_frac, has_snap)
     bz_M = _mhd_val(u0_a, u1_a, i, j, k, iBz(Eq), t_frac, has_snap)
@@ -531,7 +531,7 @@ end
         bridge::UnitBridge, te_ti::Float64, wpe_wce::Float64, mu::Float64,
         sp::HermiteSpecies, ::Val{ND}, ::Type{Eq},
     ) where {ND, Eq <: Union{AbstractSingleFluidMhd, MultiIonEq}}
-    rho_M, ux_M, uy_M, uz_M, p_M, pe_M = _mhd_bulk_state(u0_a, u1_a, i, j, k_safe(ND, kc), t_frac, has_snap, Eq)
+    rho_M, ux_M, uy_M, uz_M, _, _, _, p_M, pe_M = _mhd_bulk_state(u0_a, u1_a, i, j, k_safe(ND, kc), t_frac, has_snap, Eq)
     jcx_M, jcy_M, jcz_M = _curl_B_cell_M(u0_a, u1_a, i, j, kc, inv_2dx, t_frac, has_snap, Val(ND), Eq)
 
     rho_H = max(1.0e-30, rho_M * bridge.s_rho)
