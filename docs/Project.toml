@@ -1,8 +1,18 @@
 [deps]
 AMReX = "a8c90f12-3b4e-4d5a-9c1e-7f8a2b3c4d5e"
+CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
+LingXiaoBase = "3b7e07d8-8b1b-46b8-9a97-da9cf6c28375"
+LingXiaoBoltzX = "b7e4c190-8d3a-4f12-9a5c-3e6b2d8f1a40"
 LingXiaoCoupling = "7f1a4b5c-2d3e-4f8a-9b4c-5d6e7f8a9b0c"
+LingXiaoFluid = "c4d7e812-6a9b-4f10-8e3d-2a5b7c9d1e04"
+LingXiaoHermite = "c8d5a210-9e4b-4c23-8b6d-4f7e3a9c2b51"
+LingXiaoPIC = "f2e81a34-5c6b-4e8d-9a2f-1b3c5d7e9f01"
+Literate = "98b081ad-f1c9-55d3-8b20-4c87d4299306"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 
 [sources]
 LingXiaoCoupling = {path = ".."}

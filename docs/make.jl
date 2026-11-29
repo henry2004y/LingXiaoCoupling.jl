@@ -1,9 +1,31 @@
 using Documenter
 using DocumenterVitepress
+using Literate
 using AMReX
 using LingXiaoCoupling
 
 !AMReX.amrex_initialized() && AMReX.amrex_init(false)
+
+const EXAMPLES_DIR = joinpath(@__DIR__, "..", "examples")
+const EXAMPLES_OUT = joinpath(@__DIR__, "src", "examples")
+mkpath(EXAMPLES_OUT)
+
+const DEMO_SCRIPTS = [
+    "01_mhd_hybrid_pic.jl",
+    "02_multifluid_implicit_pic.jl",
+    "03_mhd_explicit_pic.jl",
+    "04_mhd_boltzx_vlasov.jl",
+    "05_mhd_hermite_vlasov.jl",
+]
+
+for script in DEMO_SCRIPTS
+    Literate.markdown(
+        joinpath(EXAMPLES_DIR, script),
+        EXAMPLES_OUT;
+        documenter = true,
+        credit = false,
+    )
+end
 
 DocMeta.setdocmeta!(
     LingXiaoCoupling,
@@ -35,6 +57,13 @@ try
                 "MHD / Multi-Fluid ↔ PIC" => "usage_pic.md",
                 "MHD ↔ Vlasov DG (BoltzX & Hermite)" => "usage_vlasov.md",
                 "Dynamic AMR, MPI & Extending" => "amr_and_mpi.md",
+            ],
+            "Coupling Demonstrations" => [
+                "MHD (MhdPeEq) ↔ Hybrid-PIC" => "examples/01_mhd_hybrid_pic.md",
+                "5-Moment Fluid ↔ Implicit Full-PIC" => "examples/02_multifluid_implicit_pic.md",
+                "MHD ↔ Explicit Full-PIC" => "examples/03_mhd_explicit_pic.md",
+                "MHD ↔ BoltzX Hybrid-Vlasov DG" => "examples/04_mhd_boltzx_vlasov.md",
+                "MHD ↔ Hermite AW-Hermite DG" => "examples/05_mhd_hermite_vlasov.md",
             ],
             "API Reference" => "api.md",
         ],

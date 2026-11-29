@@ -16,6 +16,9 @@ hero:
     - theme: alt
       text: Solver Guides
       link: /usage_pic
+    - theme: brand
+      text: Coupling Demos
+      link: /examples/01_mhd_hybrid_pic
     - theme: alt
       text: API Reference
       link: /api
@@ -38,13 +41,13 @@ features:
 
 ## Supported Model Combinations
 
-| Primary Solver (`LingXiaoFluid`) | Secondary Solver | Coupling Constructor | Module Location |
-| :--- | :--- | :--- | :--- |
-| `MhdEq`, `MhdPeEq`, `MhdAnisoPEq`, `MultiIonEq` | `LingXiaoPIC.HybridSimulation` | [`CoupledMhdPicSimulation`](@ref) | Core package |
-| `MhdEq`–`MultiIonEq`, `FiveMomentEq`, `SixMomentEq`, `TenMomentEq` | `LingXiaoPIC.ImplicitPICSimulation` | [`CoupledMhdImplicitPicSimulation`](@ref) | Core package |
-| `MhdEq`–`MultiIonEq`, `FiveMomentEq`, `SixMomentEq`, `TenMomentEq` | `LingXiaoPIC.ExplicitPICSimulation` | [`CoupledMhdExplicitPicSimulation`](@ref) | Core package |
-| `MhdEq`–`MultiIonEq` | `LingXiaoBoltzX.Simulation` | [`CoupledMhdBoltzXSimulation`](@ref) | `LingXiaoCouplingBoltzXExt` |
-| `MhdEq`–`MultiIonEq` | `LingXiaoHermite.HermiteSimulation` | [`CoupledMhdHermiteSimulation`](@ref) | `LingXiaoCouplingHermiteExt` |
+| Primary Solver (`LingXiaoFluid`) | Secondary Solver | Coupling Constructor | Module Location | Demonstration |
+| :--- | :--- | :--- | :--- | :--- |
+| `MhdEq`, `MhdPeEq`, `MhdAnisoPEq`, `MultiIonEq` | `LingXiaoPIC.HybridSimulation` | [`CoupledMhdPicSimulation`](@ref) | Core package | [Demo 1](examples/01_mhd_hybrid_pic.md) |
+| `MhdEq`–`MultiIonEq`, `FiveMomentEq`, `SixMomentEq`, `TenMomentEq` | `LingXiaoPIC.ImplicitPICSimulation` | [`CoupledMhdImplicitPicSimulation`](@ref) | Core package | [Demo 2](examples/02_multifluid_implicit_pic.md) |
+| `MhdEq`–`MultiIonEq`, `FiveMomentEq`, `SixMomentEq`, `TenMomentEq` | `LingXiaoPIC.ExplicitPICSimulation` | [`CoupledMhdExplicitPicSimulation`](@ref) | Core package | [Demo 3](examples/03_mhd_explicit_pic.md) |
+| `MhdEq`–`MultiIonEq` | `LingXiaoBoltzX.Simulation` | [`CoupledMhdBoltzXSimulation`](@ref) | `LingXiaoCouplingBoltzXExt` | [Demo 4](examples/04_mhd_boltzx_vlasov.md) |
+| `MhdEq`–`MultiIonEq` | `LingXiaoHermite.HermiteSimulation` | [`CoupledMhdHermiteSimulation`](@ref) | `LingXiaoCouplingHermiteExt` | [Demo 5](examples/05_mhd_hermite_vlasov.md) |
 
 ## Minimal Quick Start
 

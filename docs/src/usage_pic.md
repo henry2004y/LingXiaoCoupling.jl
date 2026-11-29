@@ -14,6 +14,10 @@ CurrentModule = LingXiaoCoupling
 
 ## 1. MHD / Multi-Fluid ↔ Hybrid-PIC
 
+::: tip Runnable Demonstration
+See [Demo 1: Multi-Equation MHD (`MhdPeEq`) ↔ Hybrid-PIC](examples/01_mhd_hybrid_pic.md) for a full runnable 2-level AMR drifting-plasma simulation ($T_{\text{end}} = 2.0$) with generated mesh, SDF weight, and end-state equilibrium profiles.
+:::
+
 [`CoupledMhdPicSimulation`](@ref) creates a `LingXiaoPIC.PICGrid` directly on `fluid.grid.amr`, synchronizes `cell_status` active/buffer bits (`Bit.iKineticActive_` / `Bit.iKineticBuffer_`), and runs zero-allocation FAB kernels for boundary extraction (`extract_pic_coupling_state!`) and kinetic ion feedback (`inject_pic_feedback!`).
 
 ```julia
@@ -93,6 +97,11 @@ end
 ---
 
 ## 2. MHD / Multi-Fluid ↔ Full-PIC (Implicit & Explicit)
+
+::: tip Runnable Demonstrations
+- [Demo 2: 5-Moment Two-Fluid (`FiveMomentEq{2}`) ↔ Semi-Implicit Full-PIC](examples/02_multifluid_implicit_pic.md) simulates a drifting magnetized plasma ($T_{\text{end}} = 1.0$) on a staggered 2-level cell-vs-node GMRES/Dirichlet mesh and verifies `UnitBridge` field consistency.
+- [Demo 3: MHD (`MhdEq`) ↔ Explicit Full-PIC](examples/03_mhd_explicit_pic.md) simulates a drifting plasma ($T_{\text{end}} = 2.0$) on a multi-FAB sponge buffer mesh and verifies exterior convective $E_y$ pinning.
+:::
 
 Full-PIC coupling (`CoupledMhdImplicitPicSimulation`, `CoupledMhdExplicitPicSimulation`) solves full electron + ion Maxwell–Vlasov particle dynamics inside the kinetic subdomain:
 

@@ -15,6 +15,10 @@ Both solvers evolve nodal Gauss–Lobatto–Legendre (GLL) Discontinuous Galerki
 
 ## 1. MHD / Multi-Fluid ↔ `LingXiaoBoltzX.jl` (Hybrid-Vlasov DG)
 
+::: tip Runnable Demonstration
+See [Demo 4: MHD (`MhdEq`) ↔ `LingXiaoBoltzX.jl` Hybrid-Vlasov DG](examples/04_mhd_boltzx_vlasov.md) for a 2-level AMR drifting-plasma simulation ($T_{\text{end}} = 0.20$) with generated FV ↔ GLL DG mesh figures, coarse–fine interface zoom, and active-cell shifted Maxwellian $f(v_x, v_y)$ slices.
+:::
+
 Load `using LingXiaoBoltzX` before constructing [`CoupledMhdBoltzXSimulation`](@ref). It wraps `fluid.grid.amr` into a shared `DGGrid{ND}` with matching dimensionality `ND = fluid.grid.ndim`, supports both dense and adaptive `sparse = true` velocity patches, and couples at every Ohm/Faraday/Vlasov stage:
 
 - **`pre_ohm_fn`**: Populates macroscopic ion density, bulk velocity, and electron pressure on non-active (`!Bit.is_kinetic_active`) GLL nodes from time-interpolated MHD.
@@ -68,6 +72,10 @@ end
 ---
 
 ## 2. MHD / Multi-Fluid ↔ `LingXiaoHermite.jl` (AW-Hermite DG)
+
+::: tip Runnable Demonstration
+See [Demo 5: MHD (`MhdEq`) ↔ `LingXiaoHermite.jl` AW-Hermite DG](examples/05_mhd_hermite_vlasov.md) for a level-embedded (`coupling_level = 1`) 2-level AMR drifting-plasma simulation ($T_{\text{end}} = 0.20$) with generated `uncovered_faces` mesh figures, end-state density cuts, and Hermite modal spectra.
+:::
 
 Load `using LingXiaoHermite` before constructing [`CoupledMhdHermiteSimulation`](@ref). Unlike BoltzX (which spans the AMR hierarchy at every level), the AW-Hermite solver embeds on a chosen AMR level **`coupling_level`** (defaulting to `n_levels(fluid.grid) - 1`, i.e. the finest fluid level covering the kinetic subdomain):
 
