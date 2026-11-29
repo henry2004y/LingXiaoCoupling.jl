@@ -1,4 +1,4 @@
-See [README.md](./README.md) for the overview of `LingXiaoCoupling.jl` (shared-`AMReX.AmrCore` multi-solver coupling layer uniting `LingXiaoFluid` and `LingXiaoPIC`).
+See [README.md](./README.md) for the overview of `LingXiaoCoupling.jl` (shared-`AMReX.AmrCore` multi-solver coupling layer uniting `LingXiaoFluid` with `LingXiaoPIC`, `LingXiaoBoltzX`, and `LingXiaoHermite`).
 
 # Code, invariants, and commits
 - Format Julia code with [Runic.jl](https://github.com/fredrikekre/Runic.jl) (92-char limit; checked by [`.github/workflows/CI.yml`](./.github/workflows/CI.yml)).
