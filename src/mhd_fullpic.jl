@@ -295,7 +295,9 @@ function _build_and_wrap_fullpic(
     reg = region === nothing ?
         CouplingRegion(pic_shapes; buffer_width = buffer_width, blend_width = cfg.blend_width) :
         region
-    fbc = field_bc === nothing ? _inherit_pic_field_bc(fluid.bc_cfg, fluid.grid, bridge) : field_bc
+    fbc = field_bc === nothing ?
+        _inherit_pic_field_bc(fluid.bc_cfg, fluid.grid, bridge; use_ionosphere = fluid.ionosphere !== nothing) :
+        field_bc
     pbc = part_bc === nothing ? _inherit_pic_part_bc(fluid.bc_cfg, fluid.grid) : part_bc
     b0_cfg = intrinsic_field === nothing ? _inherit_pic_b0(fluid.phys, bridge) : intrinsic_field
 

@@ -1,19 +1,22 @@
 using AMReX: AMReX
+using Exosphere: CartesianNeutralGrid, GriddedNeutralField, Photoionization, TwoWayCoupling
+using IonosphereElectrodynamics: IonosphereConfig, IonosphereSolver, UniformConductance
 using LingXiaoBase: AbstractGeoShape, Bit, BoxShape, HermiteUnits, HybridUnits, MhdUnits,
     NormalizedUnits, PhysicalUnits, SphereShape, gll_basis, grid, simulation_step,
     simulation_time, units
 using LingXiaoBoltzX: LingXiaoBoltzX, Simulation as BoltzXSimulation
 using LingXiaoCoupling
-using LingXiaoFluid: AmrConfig, BCConfig, BC_PERIODIC, FLUX_RUSANOV, FiveMomentEq,
-    FiveMomentPhysics, FluidGrid, FluidSolver, GridConfig, LIMITER_MINMOD, MhdAnisoPEq,
-    MhdEq, MhdHypEq, MhdPeEq, MhdPhysics, MultiIon2Eq, MultiIonPhysics, SolverConfig,
-    TenMomentEq, TenMomentPhysics, iBx, iBy, iBz, iP, iPe, iPpar, iRho, init_state!, n_levels,
-    register_refine_shape!
+using LingXiaoFluid: AmrConfig, BCConfig, BC_FLOAT, BC_INFLOW, BC_PERIODIC, FLUX_LINDE, FLUX_RUSANOV,
+    FiveMomentEq, FiveMomentPhysics, FluidExosphereSource, FluidGrid, FluidSolver, GridConfig,
+    LIMITER_MC3, LIMITER_MINMOD, MhdAnisoPEq, MhdEq, MhdHypEq, MhdPeEq, MhdPhysics, MultiIon2Eq,
+    MultiIonPhysics, SolverConfig, TenMomentEq, TenMomentPhysics, fill_ghost_cells!, iBx, iBy, iBz,
+    iP, iPe, iPpar, iRho, init_state!, n_levels, register_refine_shape!
 using LingXiaoHermite: HermiteSimulation, HermiteSpecies, extract_hermite_moments!,
     init_maxwellian!
-using LingXiaoPIC: ExplicitPICSimulation, ExplicitSolverConfig, HybridSimulation,
-    HybridSolverConfig, ImplicitPICSimulation, ImplicitSolverConfig, LingXiaoPIC, PICGrid,
-    SpeciesConfig, init_particles_maxwellian!, GridConfig as PICGridConfig
+using LingXiaoPIC: BODY_IONOSPHERE, ExplicitPICSimulation, ExplicitSolverConfig, FieldBCConfig,
+    HybridSimulation, HybridSolverConfig, ImplicitPICSimulation, ImplicitSolverConfig, LingXiaoPIC,
+    PICGrid, ReactionSet, SourceParticles, SpeciesConfig, apply_node_E_bc!,
+    init_particles_maxwellian!, GridConfig as PICGridConfig
 using LingXiaoTest: run_hygiene_checks, verify_api_coverage
 using Random: Random
 using StaticArrays: SVector
@@ -1092,6 +1095,119 @@ end
                 regrid_coupled!(cs_grow, 0.0)
                 @test n_levels(cs_grow.secondary.grid) == 2
                 @test step!(cs_grow, 0.001) == 0.001
+            end
+
+            @testset "M2C: Shared IonosphereSolver & Non-Double-Counted Exosphere" begin
+                # 1. Non-double-counted two-way Exosphere partitioning across Fluid + PIC
+                g_cfg_ex = GridConfig(
+                    n_cells = (4, 4, 4),
+                    prob_lo = (-2.0, -2.0, -2.0),
+                    prob_hi = (2.0, 2.0, 2.0),
+                    is_periodic = (true, true, true),
+                    max_grid_size = 4,
+                )
+                fgrid_ex = FluidGrid(g_cfg_ex)
+                phys_ex = MhdPhysics(MhdEq; gamma = 5.0 / 3.0)
+                fl_ex = FluidSolver(fgrid_ex, phys_ex; solver_cfg = SolverConfig(flux = FLUX_RUSANOV, limiter = LIMITER_MINMOD))
+                init_state!(fl_ex, (x, y, z) -> SVector(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5); is_primitive = true)
+
+                sp_ex = [
+                    SpeciesConfig(
+                        name = "proton", charge = 1.0, mass = 1.0,
+                        ppc = (2, 2, 2), density = 1.0, u_bulk = (0.0, 0.0, 0.0), u_th = (0.05, 0.05, 0.05),
+                    ),
+                ]
+                # Half-box kinetic active: x > 0
+                c_ex = CoupledMhdPicSimulation(
+                    fl_ex, sp_ex;
+                    pic_shapes = (BoxShape((0.0, -2.0, -2.0), (2.0, 2.0, 2.0)),),
+                    buffer_width = 0.0,
+                    feedback_alpha = 0.5,
+                )
+
+                ngrid_ex = CartesianNeutralGrid((-1.5, -1.5, -1.5), (1.0, 1.0, 1.0), (4, 4, 4))
+                g_neu_shared = GriddedNeutralField(ngrid_ex, 1; masses = [1.0], two_way = true)
+                g_neu_shared.n .= 4.0
+                g_neu_shared.T .= 0.2
+                nu_ph = 0.25
+                fl_src = FluidExosphereSource(g_neu_shared, Photoionization(nu_ph); m_ion = 1.0, kB = 1.0)
+                pic_rx_bad = ReactionSet(
+                    NormalizedUnits(), c_ex.pic;
+                    exosphere = g_neu_shared, component_species = [1], photo_rates = [nu_ph],
+                    source_particles = SourceParticles(ppc = (1, 1, 1)), active_only = false,
+                )
+                @test_throws ArgumentError configure_coupled_exosphere!(c_ex, fl_src, pic_rx_bad)
+
+                pic_rx = ReactionSet(
+                    NormalizedUnits(), c_ex.pic;
+                    exosphere = g_neu_shared, component_species = [1], photo_rates = [nu_ph],
+                    source_particles = SourceParticles(ppc = (1, 1, 1)), active_only = true,
+                )
+                step_coupled_exosphere!(c_ex, fl_src, pic_rx, 0.01; reset_neutral_sources = true)
+
+                # Every single of the 64 cells should have EXACTLY ONE contribution (rate = -nu_ph * n_n = -1.0)!
+                # Any double-counting would give -2.0 in active/overlap cells, and missed cells would give 0.0.
+                @test all(v -> isapprox(v, -nu_ph * 4.0; atol = 1.0e-12), g_neu_shared.sources.dn)
+
+                # 2. Shared IonosphereSolver (CoupledIonosphereManager) across 3D dipole Fluid + PIC
+                g_cfg_mi = GridConfig(
+                    n_cells = (8, 8, 8),
+                    prob_lo = (-4.0, -4.0, -4.0),
+                    prob_hi = (4.0, 4.0, 4.0),
+                    is_periodic = (false, false, false),
+                    max_grid_size = 8,
+                    use_body = true,
+                    body_radius = 1.5,
+                )
+                fgrid_mi = FluidGrid(g_cfg_mi)
+                sw_mi = SVector{8, Float64}(1.0, -1.0, 0.0, 0.0, 0.0, 0.0, -0.05, 0.1)
+                bs_mi = SVector{8, Float64}(2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2)
+                phys_mi = MhdPhysics(
+                    MhdEq;
+                    use_b0 = true, dipole_moment = (0.0, 0.0, -2.0),
+                    use_boris_simple = true, c_light = 10.0,
+                    body_state = bs_mi, solar_wind = sw_mi,
+                )
+                bc_mi = BCConfig(xlo = BC_FLOAT, xhi = BC_INFLOW, ylo = BC_FLOAT, yhi = BC_FLOAT, zlo = BC_FLOAT, zhi = BC_FLOAT)
+
+                icfg_mi = IonosphereConfig(; n_theta_hem = 13, n_phi = 24, conductance = UniformConductance(5.0, 2.0))
+                isolver_shared = IonosphereSolver(icfg_mi; r_iono = 0.75, dipole_moment = (0.0, 0.0, -2.0))
+                mgr = CoupledIonosphereManager(isolver_shared; r_fac = 2.0, u_max = 0.5)
+
+                fl_mi = FluidSolver(
+                    fgrid_mi, phys_mi;
+                    solver_cfg = SolverConfig(flux = FLUX_LINDE, limiter = LIMITER_MC3, cfl = 0.4),
+                    bc_cfg = bc_mi,
+                    ionosphere = mgr.fluid_coupler,
+                )
+                init_state!(fl_mi, (x, y, z) -> begin
+                    r2 = x * x + y * y + z * z + 1.0
+                    SVector{8, Float64}(1.0, -0.5, 0.0, 0.0, -0.05 * y / r2, 0.05 * x / r2, -0.05 + 0.02 * (x * z) / r2, 0.1)
+                end)
+
+                sp_mi = [
+                    SpeciesConfig(
+                        name = "proton", charge = 1.0, mass = 1.0,
+                        ppc = (1, 1, 1), density = 1.0, u_bulk = (0.0, 0.0, 0.0), u_th = (0.05, 0.05, 0.05),
+                    ),
+                ]
+                c_mi = CoupledMhdPicSimulation(
+                    fl_mi, sp_mi;
+                    pic_shapes = (BoxShape((-3.0, 0.0, -3.0), (3.0, 3.0, 3.0)),),
+                    buffer_width = 0.0,
+                    feedback_alpha = 0.5,
+                )
+                attach_coupled_ionosphere!(c_mi, mgr)
+                @test c_mi.fluid.ionosphere === mgr.fluid_coupler
+                @test c_mi.pic.ionosphere === mgr.pic_coupler
+                @test c_mi.fluid.ionosphere.solver === c_mi.pic.ionosphere.solver === isolver_shared
+                @test c_mi.pic.field_bc.body_mode == BODY_IONOSPHERE
+
+                @test update_coupled_ionosphere!(mgr, c_mi; force = true)
+                @test maximum(abs, isolver_shared.phi_pot) > 0.0
+                fill_ghost_cells!(c_mi.fluid, c_mi.fluid.time)
+                apply_node_E_bc!(c_mi.pic.grid, 0, c_mi.pic.node_E[1], c_mi.pic.field_bc; ionosphere = c_mi.pic.ionosphere, b0 = c_mi.pic.b0)
+                @test AMReX.norm0(c_mi.pic.node_E[1], 0, 0) > 0.0
             end
 
             @testset "Coupled Rank-Independent Checkpoint / Restart (M2A)" begin

@@ -65,10 +65,12 @@ end
     return PBC_OPEN
 end
 
-function _inherit_pic_field_bc(bc::BCConfig, grid::FluidGrid, bridge::UnitBridge)::FieldBCConfig
+function _inherit_pic_field_bc(
+        bc::BCConfig, grid::FluidGrid, bridge::UnitBridge; use_ionosphere::Bool = false,
+    )::FieldBCConfig
     lo = (_map_fluid_field_bc(bc.xlo), _map_fluid_field_bc(bc.ylo), _map_fluid_field_bc(bc.zlo))
     hi = (_map_fluid_field_bc(bc.xhi), _map_fluid_field_bc(bc.yhi), _map_fluid_field_bc(bc.zhi))
-    bmode = grid.config.use_body ? BODY_LINETIED : BODY_NONE
+    bmode = grid.config.use_body ? (use_ionosphere ? BODY_IONOSPHERE : BODY_LINETIED) : BODY_NONE
     _ = bridge
     return FieldBCConfig(; lo = lo, hi = hi, body_mode = bmode)
 end
@@ -231,7 +233,9 @@ function CoupledMhdPicSimulation(
         CouplingRegion(pic_shapes; buffer_width = buffer_width, blend_width = cfg.blend_width) :
         region
 
-    fbc = field_bc === nothing ? _inherit_pic_field_bc(fluid.bc_cfg, fluid.grid, bridge) : field_bc
+    fbc = field_bc === nothing ?
+        _inherit_pic_field_bc(fluid.bc_cfg, fluid.grid, bridge; use_ionosphere = fluid.ionosphere !== nothing) :
+        field_bc
     pbc = part_bc === nothing ? _inherit_pic_part_bc(fluid.bc_cfg, fluid.grid) : part_bc
     b0_cfg = intrinsic_field === nothing ? _inherit_pic_b0(fluid.phys, bridge) : intrinsic_field
 

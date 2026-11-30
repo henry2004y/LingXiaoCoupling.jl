@@ -5,6 +5,8 @@ version = "0.1.0"
 
 [deps]
 AMReX = "a8c90f12-3b4e-4d5a-9c1e-7f8a2b3c4d5e"
+Exosphere = "47cd2838-a960-420f-862c-bf8cfebb7396"
+IonosphereElectrodynamics = "8a2b5c6d-3e4f-4a9b-8c5d-6e7f8a9b0c1d"
 LingXiaoBase = "3b7e07d8-8b1b-46b8-9a97-da9cf6c28375"
 LingXiaoFluid = "c4d7e812-6a9b-4f10-8e3d-2a5b7c9d1e04"
 LingXiaoIO = "fc646fdc-dc5a-4f1f-b6ce-ba8261dcbc48"
@@ -22,6 +24,8 @@ LingXiaoCouplingHermiteExt = "LingXiaoHermite"
 
 [compat]
 AMReX = "0.1"
+Exosphere = "0.1"
+IonosphereElectrodynamics = "0.1"
 LingXiaoBase = "0.1"
 LingXiaoBoltzX = "0.1"
 LingXiaoFluid = "0.1"
