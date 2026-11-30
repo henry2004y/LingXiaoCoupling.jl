@@ -5,7 +5,7 @@ using LingXiaoBase: AbstractGeoShape, AbstractUnitSystem, Bit, reallocate_fields
 import LingXiaoCoupling: CoupledMhdHermiteSimulation, CoupledSimulation, CouplingConfig,
     CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!,
     _load_secondary_checkpoint!, _mhd_bulk_state, _mhd_pe_value, _mhd_pi_value, _mhd_val,
-    _save_secondary_checkpoint!, active_coupling_levels, advance_kinetic_substep!,
+    _prepare_regrid_secondary_snapshot!, _save_secondary_checkpoint!, active_coupling_levels, advance_kinetic_substep!,
     build_unit_bridge, compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!,
     mark_coupling_region!, regrid_coupled!, regrid_secondary!,
     sync_fluid_to_kinetic_fields!, sync_fluid_to_kinetic_state!, sync_kinetic_to_fluid!,
@@ -827,8 +827,13 @@ function advance_kinetic_substep!(
         st, g, fluid, snap, bridge, cfg, tf, hsim.wpe_wce, mu, sim.adapter_state,
     )
     post_cb = s -> _mask_hermite_rhs!(s, fluid)
+    active_mask = fluid.grid.cell_status[hsim.grid.coupling_level + 1]
 
-    step!(hsim; dt = dt_H, ext_em_bc_cb = ext_em_cb, ext_trace_bc_cb = ext_tr_cb, rhs_post_cb = post_cb)
+    step!(
+        hsim;
+        dt = dt_H, ext_em_bc_cb = ext_em_cb, ext_trace_bc_cb = ext_tr_cb,
+        rhs_post_cb = post_cb, active_mask = active_mask,
+    )
     return sim
 end
 
@@ -1100,28 +1105,35 @@ function _copy_species_C_overlap!(
     return nothing
 end
 
+function _prepare_regrid_secondary_snapshot!(
+        sim::CoupledSimulation{<:FluidSolver, <:HermiteSimulation},
+    )
+    hsim = sim.secondary
+    hgrid = hsim.grid
+    state = sim.adapter_state
+    old_lev = hgrid.coupling_level
+
+    if sim.config.preserve_kinetic_on_regrid
+        state.old_ba = AMReX.box_array(hgrid, old_lev)
+        state.old_dm = AMReX.dist_map(hgrid, old_lev)
+        f = hsim.fields
+        state.old_em = [f.Ex, f.Ey, f.Ez, f.Bx, f.By, f.Bz]
+        state.old_species_C = [(st.patches, st.patch_map) for st in hsim.species_states]
+        state.old_coupling_level = old_lev
+        state.has_regrid_snap = true
+    else
+        state.has_regrid_snap = false
+    end
+    return nothing
+end
+
 function regrid_coupled!(
         sim::CoupledSimulation{<:FluidSolver, <:HermiteSimulation},
         time::Real = sim.time,
     )
     @timeit sim.timer "regrid_coupled!" begin
         t = Float64(time)
-        hsim = sim.secondary
-        hgrid = hsim.grid
-        state = sim.adapter_state
-        old_lev = hgrid.coupling_level
-
-        if sim.config.preserve_kinetic_on_regrid
-            state.old_ba = AMReX.box_array(hgrid, old_lev)
-            state.old_dm = AMReX.dist_map(hgrid, old_lev)
-            f = hsim.fields
-            state.old_em = [f.Ex, f.Ey, f.Ez, f.Bx, f.By, f.Bz]
-            state.old_species_C = [(st.patches, st.patch_map) for st in hsim.species_states]
-            state.old_coupling_level = old_lev
-            state.has_regrid_snap = true
-        else
-            state.has_regrid_snap = false
-        end
+        _prepare_regrid_secondary_snapshot!(sim)
 
         regrid!(sim.primary, t)
         invalidate_snapshot!(sim.snapshot)

@@ -10,7 +10,7 @@ using LingXiaoBoltzX: LingXiaoBoltzX, DGGrid, DGHybridFields, Simulation as Bolt
 import LingXiaoCoupling: CoupledMhdBoltzXSimulation, CoupledSimulation, CouplingConfig,
     CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!,
     _load_secondary_checkpoint!, _mhd_bulk_state, _mhd_pe_value, _mhd_pi_value,
-    _save_secondary_checkpoint!, active_coupling_levels, advance_kinetic_substep!,
+    _prepare_regrid_secondary_snapshot!, _save_secondary_checkpoint!, active_coupling_levels, advance_kinetic_substep!,
     build_unit_bridge, compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!,
     mark_coupling_region!, regrid_coupled!, regrid_secondary!,
     sync_fluid_to_kinetic_fields!, sync_fluid_to_kinetic_state!, sync_kinetic_to_fluid!,
@@ -1149,37 +1149,44 @@ function _synced_boltzx_vecs(f::DGHybridFields)
     return (f.Bx, f.By, f.Bz, f.psi, f.Ex, f.Ey, f.Ez, f.n, f.ux, f.uy, f.uz, f.Pe, f.Pe_par, f.Pe_perp)
 end
 
+function _prepare_regrid_secondary_snapshot!(
+        sim::CoupledSimulation{<:FluidSolver, <:BoltzXSimulation},
+    )
+    vlasov = sim.secondary
+    vgrid = vlasov.grid
+    state = sim.adapter_state
+    old_nlev = n_levels(vgrid)
+    ms = vlasov.multispecies
+    phase_lists = ms !== nothing ? ms.phases : (vlasov.phase,)
+    synced = _synced_boltzx_vecs(vlasov.fields)
+
+    if sim.config.preserve_kinetic_on_regrid && old_nlev >= 1
+        for lev in (old_nlev - 1):-1:1
+            for fv in synced
+                average_down_dg_fields!(fv[lev], fv[lev + 1], vlasov.basis_f64, vgrid, lev - 1)
+            end
+            for pl in phase_lists
+                average_down_dg_vlasov!(pl[lev], pl[lev + 1], vlasov.basis_x, vgrid)
+            end
+        end
+        state.old_bas = [AMReX.box_array(vgrid, l) for l in 0:(old_nlev - 1)]
+        state.old_dms = [AMReX.dist_map(vgrid, l) for l in 0:(old_nlev - 1)]
+        state.old_fields = [[fv[l + 1] for fv in synced] for l in 1:(old_nlev - 1)]
+        state.old_phases = [[pl[l + 1] for l in 1:(old_nlev - 1)] for pl in phase_lists]
+        state.has_regrid_snap = true
+    else
+        state.has_regrid_snap = false
+    end
+    return nothing
+end
+
 function regrid_coupled!(
         sim::CoupledSimulation{<:FluidSolver, <:BoltzXSimulation},
         time::Real = sim.time,
     )
     @timeit sim.timer "regrid_coupled!" begin
         t = Float64(time)
-        vlasov = sim.secondary
-        vgrid = vlasov.grid
-        state = sim.adapter_state
-        old_nlev = n_levels(vgrid)
-        ms = vlasov.multispecies
-        phase_lists = ms !== nothing ? ms.phases : (vlasov.phase,)
-        synced = _synced_boltzx_vecs(vlasov.fields)
-
-        if sim.config.preserve_kinetic_on_regrid && old_nlev >= 1
-            for lev in (old_nlev - 1):-1:1
-                for fv in synced
-                    average_down_dg_fields!(fv[lev], fv[lev + 1], vlasov.basis_f64, vgrid, lev - 1)
-                end
-                for pl in phase_lists
-                    average_down_dg_vlasov!(pl[lev], pl[lev + 1], vlasov.basis_x, vgrid)
-                end
-            end
-            state.old_bas = [AMReX.box_array(vgrid, l) for l in 0:(old_nlev - 1)]
-            state.old_dms = [AMReX.dist_map(vgrid, l) for l in 0:(old_nlev - 1)]
-            state.old_fields = [[fv[l + 1] for fv in synced] for l in 1:(old_nlev - 1)]
-            state.old_phases = [[pl[l + 1] for l in 1:(old_nlev - 1)] for pl in phase_lists]
-            state.has_regrid_snap = true
-        else
-            state.has_regrid_snap = false
-        end
+        _prepare_regrid_secondary_snapshot!(sim)
 
         regrid!(sim.primary, t)
         invalidate_snapshot!(sim.snapshot)

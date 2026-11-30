@@ -1548,6 +1548,14 @@ function regrid_secondary!(
     return sim
 end
 
+function regrid_secondary!(coupled::CoupledMhdPicSimulation, time::Real = coupled.time)
+    _regrid_hybrid_secondary!(
+        coupled.fluid, coupled.pic, coupled.region, coupled.config, coupled.unit_bridge,
+        coupled.adapter_state, coupled.snapshot, coupled.sdf_weights, Float64(time),
+    )
+    return coupled
+end
+
 """
     regrid_coupled!(coupled::CoupledMhdPicSimulation, time::Real=coupled.time)
 
@@ -1607,11 +1615,49 @@ function regrid_coupled!(coupled::CoupledMhdPicSimulation, time::Real = coupled.
     return coupled
 end
 
+function sync_fluid_to_kinetic_fields!(
+        coupled::CoupledMhdPicSimulation,
+        t_frac::Real = 1.0;
+        overwrite_all::Bool = false,
+    )
+    return sync_fluid_to_pic!(coupled; overwrite_all = overwrite_all, t_frac = Float64(t_frac))
+end
+
+function _advance_mhd_pic_subcycles!(coupled::CoupledMhdPicSimulation, dt_f::Float64)
+    cfg = coupled.config
+    n_sub = cfg.n_subcycles
+    if cfg.subcycle_mode === :auto
+        dt_kin_prim = compute_kinetic_dt(coupled)
+        if isfinite(dt_kin_prim) && dt_kin_prim > 0.0
+            n_auto = ceil(Int, dt_f / dt_kin_prim)
+            n_sub = max(n_sub, n_auto)
+        end
+    end
+    n_sub = max(1, n_sub)
+
+    sub_dt_kin = (dt_f / n_sub) * coupled.unit_bridge.s_t
+    for sub in 1:n_sub
+        t_frac = sub / n_sub
+        sync_fluid_to_pic!(coupled; overwrite_all = false, t_frac = t_frac)
+        advance_kinetic_substep!(coupled, sub_dt_kin, t_frac)
+    end
+
+    if cfg.buffer_refresh_interval > 0 && ((coupled.step + 1) % cfg.buffer_refresh_interval == 0)
+        sync_fluid_to_kinetic_state!(coupled, 1.0; mode = :buffer)
+    end
+
+    alpha = coupled.feedback_alpha
+    if alpha > 0.0
+        sync_pic_to_fluid!(coupled; alpha = alpha)
+    end
+    return nothing
+end
+
 """
     step!(coupled::CoupledMhdPicSimulation, dt::Real) -> Float64
 
-Execute one coupled MHD-AEPIC time step of duration `dt`:
-1. Snapshot pre-advance MHD state (if `time_interp_mhd == true`), then advance `coupled.fluid` by `dt`.
+Execute one coupled MHD-AEPIC time step of duration `dt` (using `:lie` or `:strang` splitting):
+1. Snapshot pre-advance MHD state (if `time_interp_mhd == true`), then advance `coupled.fluid`.
 2. Compute kinetic substep count `n_sub` (fixed or MPI-reduced `:auto`).
 3. For each substep, push time-interpolated MHD boundary/buffer fields to `coupled.pic` and
    advance `coupled.pic` with stage-level boundary pinning.
@@ -1622,39 +1668,31 @@ function step!(coupled::CoupledMhdPicSimulation, dt::Real)
     dt_f = Float64(dt)
     @timeit coupled.timer "step!" begin
         cfg = coupled.config
-        if cfg.time_interp_mhd
-            snapshot_fluid_state!(coupled.snapshot, coupled.fluid)
-        end
-        advance!(coupled.fluid, dt_f)
-        fill_ghost_cells!(coupled.fluid, coupled.fluid.time)
-        if cfg.time_interp_mhd
-            coupled.snapshot.t1 = coupled.fluid.time
-        end
-
-        n_sub = cfg.n_subcycles
-        if cfg.subcycle_mode === :auto
-            dt_kin_prim = compute_kinetic_dt(coupled)
-            if isfinite(dt_kin_prim) && dt_kin_prim > 0.0
-                n_auto = ceil(Int, dt_f / dt_kin_prim)
-                n_sub = max(n_sub, n_auto)
+        if cfg.splitting === :strang
+            dt_half = 0.5 * dt_f
+            advance!(coupled.fluid, dt_half)
+            fill_ghost_cells!(coupled.fluid, coupled.fluid.time)
+            if cfg.time_interp_mhd
+                snapshot_fluid_state!(coupled.snapshot, coupled.fluid)
+                coupled.snapshot.t1 = coupled.fluid.time
             end
-        end
-        n_sub = max(1, n_sub)
 
-        sub_dt_kin = (dt_f / n_sub) * coupled.unit_bridge.s_t
-        for sub in 1:n_sub
-            t_frac = sub / n_sub
-            sync_fluid_to_pic!(coupled; overwrite_all = false, t_frac = t_frac)
-            advance_kinetic_substep!(coupled, sub_dt_kin, t_frac)
-        end
+            _advance_mhd_pic_subcycles!(coupled, dt_f)
 
-        if cfg.buffer_refresh_interval > 0 && ((coupled.step + 1) % cfg.buffer_refresh_interval == 0)
-            sync_fluid_to_kinetic_state!(coupled, 1.0; mode = :buffer)
-        end
+            advance!(coupled.fluid, dt_half)
+            fill_ghost_cells!(coupled.fluid, coupled.fluid.time)
+            invalidate_snapshot!(coupled.snapshot)
+        else
+            if cfg.time_interp_mhd
+                snapshot_fluid_state!(coupled.snapshot, coupled.fluid)
+            end
+            advance!(coupled.fluid, dt_f)
+            fill_ghost_cells!(coupled.fluid, coupled.fluid.time)
+            if cfg.time_interp_mhd
+                coupled.snapshot.t1 = coupled.fluid.time
+            end
 
-        alpha = coupled.feedback_alpha
-        if alpha > 0.0
-            sync_pic_to_fluid!(coupled; alpha = alpha)
+            _advance_mhd_pic_subcycles!(coupled, dt_f)
         end
         coupled.time = coupled.fluid.time
         coupled.step += 1

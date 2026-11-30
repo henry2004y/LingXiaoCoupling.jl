@@ -1,9 +1,9 @@
 using AMReX: AMReX
 using Exosphere: CartesianNeutralGrid, GriddedNeutralField, Photoionization, TwoWayCoupling
 using IonosphereElectrodynamics: IonosphereConfig, IonosphereSolver, UniformConductance
-using LingXiaoBase: AbstractGeoShape, Bit, BoxShape, HermiteUnits, HybridUnits, MhdUnits,
-    NormalizedUnits, PhysicalUnits, SphereShape, gll_basis, grid, simulation_step,
-    simulation_time, units
+using LingXiaoBase: AbstractGeoShape, AbstractRegionDetector, Bit, BoxShape, DynamicRegionShape,
+    HermiteUnits, HybridUnits, MhdUnits, NormalizedUnits, PhysicalUnits, SphereShape, contains_point,
+    gll_basis, grid, simulation_step, simulation_time, units
 using LingXiaoBoltzX: LingXiaoBoltzX, Simulation as BoltzXSimulation
 using LingXiaoCoupling
 using LingXiaoFluid: AmrConfig, BCConfig, BC_FLOAT, BC_INFLOW, BC_PERIODIC, FLUX_LINDE, FLUX_RUSANOV,
@@ -1248,6 +1248,165 @@ end
                     cb(sim2)
                     @test isfile(joinpath(tmpdir, "cb_chk_000002", "Header"))
                 end
+            end
+
+            @testset "M2B: Dynamic Kinetic Regions, Load Balance & Strang Splitting" begin
+                # 1. Detectors on a synthetic 2D MHD sheet + pressure jump
+                gcfg_det = GridConfig(
+                    n_cells = (16, 16, 1),
+                    prob_lo = (0.0, 0.0, 0.0),
+                    prob_hi = (1.0, 1.0, 1.0),
+                    is_periodic = (true, true, true),
+                    max_level = 0,
+                    max_grid_size = 8,
+                    blocking_factor = 4,
+                    n_ghost = 2,
+                )
+                fg_det = FluidGrid(gcfg_det)
+                phys_det = MhdPhysics(MhdEq; gamma = 5.0 / 3.0)
+                fl_det = FluidSolver(
+                    fg_det, phys_det;
+                    solver_cfg = SolverConfig(flux = FLUX_RUSANOV, limiter = LIMITER_MINMOD, cfl = 0.4),
+                    bc_cfg = BCConfig(
+                        xlo = BC_PERIODIC, xhi = BC_PERIODIC,
+                        ylo = BC_PERIODIC, yhi = BC_PERIODIC,
+                        zlo = BC_PERIODIC, zhi = BC_PERIODIC,
+                    ),
+                )
+                init_state!(
+                    fl_det,
+                    (x, y, z) -> begin
+                        byv = tanh((x - 0.5) / 0.08)
+                        pv = 0.5 + 0.5 * tanh((x - 0.25) / 0.05)
+                        SVector(1.0, 0.0, 0.0, 0.0, 0.0, byv, 0.0, pv)
+                    end;
+                    is_primitive = true,
+                )
+
+                jdet = CurrentDensityDetector(; threshold = 2.0, relative = true)
+                sdet = MagneticShearDetector(; threshold = 0.5)
+                pdet = PressureGradientDetector(; threshold = 0.2, relative = true)
+                fdet = FunctionDetector((fl, lev, i, j, k) -> (i == 8 && j == 8))
+
+                jboxes = detect_kinetic_boxes(fl_det, jdet; pad_cells = 0)
+                sboxes = detect_kinetic_boxes(fl_det, sdet; pad_cells = 0)
+                pboxes = detect_kinetic_boxes(fl_det, pdet; pad_cells = 0)
+                fboxes = detect_kinetic_boxes(fl_det, fdet; pad_cells = 1)
+                @test !isempty(jboxes)
+                @test !isempty(sboxes)
+                @test !isempty(pboxes)
+                @test length(fboxes) == 1
+                @test CompositeDetector((jdet,)).mode === :any
+                @test_throws ArgumentError CompositeDetector(AbstractRegionDetector[])
+                @test_throws ArgumentError CompositeDetector((jdet,); mode = :bad)
+                any_boxes = detect_kinetic_boxes(fl_det, CompositeDetector([jdet, pdet]; mode = :any); pad_cells = 0)
+                all_boxes = detect_kinetic_boxes(fl_det, CompositeDetector([jdet, pdet]; mode = :all); pad_cells = 0)
+                @test !isempty(any_boxes)
+                @test all(xs -> any(b -> contains_point(b, xs, 0.5, 0.5, 2), any_boxes) || !any(b -> contains_point(b, xs, 0.5, 0.5, 2), all_boxes), 0.03125:0.0625:0.96875)
+                @test length(detect_kinetic_boxes(fl_det, jdet; pad_cells = 1, max_boxes = 1)) == 1
+                merged_boxes = detect_kinetic_boxes(fl_det, CompositeDetector((jdet, pdet); mode = :any); pad_cells = 1, merge_distance = 0.5)
+                @test length(merged_boxes) == 1
+
+                # 2. DynamicRegionShape update + delta seeding/pruning + load balance helpers
+                dyn = DynamicRegionShape([BoxShape((0.125, 0.125, -1.0), (0.5, 0.5, 2.0))])
+                sp_dyn = [
+                    SpeciesConfig(
+                        name = "proton", charge = 1.0, mass = 1.0, ppc = (2, 2, 1),
+                        density = 1.0, u_bulk = (0.0, 0.0, 0.0), u_th = (0.02, 0.02, 0.02),
+                    ),
+                ]
+                cfg_dyn = CouplingConfig(
+                    feedback_alpha = 0.5,
+                    init_region_only = true,
+                    prune_exterior_particles = true,
+                )
+                sim_dyn = CoupledMhdPicSimulation(
+                    fl_det, sp_dyn;
+                    pic_shapes = (dyn,),
+                    buffer_width = 0.0625,
+                    config = cfg_dyn,
+                )
+                np0 = Int(AMReX.total_number_of_particles(sim_dyn.pic.species[1].pc))
+                @test np0 > 0
+
+                new_b = [BoxShape((0.375, 0.375, -1.0), (0.875, 0.875, 2.0))]
+                update_dynamic_region!(sim_dyn, new_b; reseed_new_cells = true, prune_deactivated = true)
+                @test length(dyn.boxes) == 1
+                @test contains_point(dyn, 0.625, 0.625, 0.5)
+                @test !contains_point(dyn, 0.125, 0.125, 0.5)
+
+                # Verify deactivated bottom-left box (x < 0.25, y < 0.25) has 0 particles and shifted region has > 0 particles
+                n_deact = 0
+                n_newact = 0
+                plo_d = AMReX.prob_lo(sim_dyn.pic.grid, 0)
+                dx_d = AMReX.cell_size(sim_dyn.pic.grid, 0)
+                AMReX.each_fab(sim_dyn.pic.grid.cell_status[1]) do mfi, _, _
+                    gidx = Int(AMReX.grid_index(mfi))
+                    tidx = Int(AMReX.local_tile_index(mfi))
+                    np = Int(AMReX.tile_num_particles(sim_dyn.pic.species[1].pc, Int32(0), Int32(gidx), Int32(tidx)))
+                    np == 0 && return nothing
+                    sv = AMReX.tile_soa_views(sim_dyn.pic.species[1].pc, 0, gidx, tidx, Val(4), Val(1))
+                    for p in 1:np
+                        AMReX.is_valid_idcpu(sv.idcpu[p]) || continue
+                        if sv.px[p] < 0.25 && sv.py[p] < 0.25
+                            n_deact += 1
+                        elseif sv.px[p] > 0.55 && sv.py[p] > 0.55
+                            n_newact += 1
+                        end
+                    end
+                end
+                @test n_deact == 0
+                @test n_newact > 0
+
+                w_lb = LoadBalanceWeights()
+                costs = compute_box_costs(sim_dyn, 0, w_lb)
+                @test length(costs) == Int(AMReX.size(AMReX.box_array(sim_dyn.fluid.grid, 0)))
+                @test all(>=(1.0), costs)
+                @test maximum(costs) > minimum(costs)
+                imb_stats = compute_load_imbalance(sim_dyn, w_lb)
+                @test imb_stats.imbalance ≈ 1.0
+                @test !rebalance_coupled!(sim_dyn; weights = w_lb, threshold = 0.0)
+                @test step!(sim_dyn, 0.001) == 0.001
+
+                # 3. Strang splitting on cold-ion MHD-PIC equilibrium
+                fg_str = FluidGrid(gcfg_det)
+                fl_str = FluidSolver(
+                    fg_str, phys_det;
+                    solver_cfg = SolverConfig(flux = FLUX_RUSANOV, limiter = LIMITER_MINMOD, cfl = 0.4),
+                    bc_cfg = BCConfig(
+                        xlo = BC_PERIODIC, xhi = BC_PERIODIC,
+                        ylo = BC_PERIODIC, yhi = BC_PERIODIC,
+                        zlo = BC_PERIODIC, zhi = BC_PERIODIC,
+                    ),
+                )
+                init_state!(fl_str, (x, y, z) -> SVector(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5); is_primitive = true)
+                sp_str = [
+                    SpeciesConfig(
+                        name = "proton", charge = 1.0, mass = 1.0, ppc = (2, 2, 1),
+                        density = 1.0, u_bulk = (0.0, 0.0, 0.0), u_th = (0.0, 0.0, 0.0),
+                    ),
+                ]
+                sim_str = CoupledMhdPicSimulation(
+                    fl_str, sp_str;
+                    pic_shapes = (BoxShape((0.25, 0.25, -1.0), (0.75, 0.75, 2.0)),),
+                    buffer_width = 0.125,
+                    config = CouplingConfig(feedback_alpha = 1.0, splitting = :strang),
+                    pic_solver_cfg = HybridSolverConfig(electron_temperature = 0.5, use_hall = true, use_upwind = false),
+                )
+                step!(sim_str, 0.002)
+                step!(sim_str, 0.002)
+                @test sim_str.step == 2
+                max_db_s = 0.0
+                max_dp_s = 0.0
+                AMReX.each_fab(fl_str.state_new[1]) do _, vbx, arr
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    for k in rz, j in ry, i in rx
+                        max_db_s = max(max_db_s, abs(arr[i, j, k, iBx(MhdEq)] - 1.0))
+                        max_dp_s = max(max_dp_s, abs(arr[i, j, k, iP(MhdEq)] - 0.5))
+                    end
+                end
+                @test max_db_s < 1.0e-12
+                @test max_dp_s < 1.0e-12
             end
         end
     finally

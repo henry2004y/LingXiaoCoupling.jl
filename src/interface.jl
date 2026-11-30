@@ -397,6 +397,11 @@ function couple!(
     )
 end
 
+function _prepare_regrid_secondary_snapshot!(sim::AbstractSharedGridCoupling)
+    _ = sim
+    return nothing
+end
+
 function regrid_coupled!(sim::CoupledSimulation, time::Real = sim.time)
     @timeit sim.timer "regrid_coupled!" begin
         t = Float64(time)
@@ -409,42 +414,64 @@ function regrid_coupled!(sim::CoupledSimulation, time::Real = sim.time)
     return sim
 end
 
+function _advance_kinetic_subcycles!(sim::CoupledSimulation, dt_f::Float64)
+    cfg = sim.config
+    n_sub = cfg.n_subcycles
+    if cfg.subcycle_mode === :auto
+        dt_kin_prim = compute_kinetic_dt(sim)
+        if isfinite(dt_kin_prim) && dt_kin_prim > 0.0
+            n_auto = ceil(Int, dt_f / dt_kin_prim)
+            n_sub = max(n_sub, n_auto)
+        end
+    end
+    n_sub = max(1, n_sub)
+
+    sub_dt_kin = (dt_f / n_sub) * sim.unit_bridge.s_t
+    for sub in 1:n_sub
+        t_frac = sub / n_sub
+        sync_fluid_to_kinetic_fields!(sim, t_frac; overwrite_all = false)
+        advance_kinetic_substep!(sim, sub_dt_kin, t_frac)
+    end
+
+    if cfg.buffer_refresh_interval > 0 && ((sim.step + 1) % cfg.buffer_refresh_interval == 0)
+        sync_fluid_to_kinetic_state!(sim, 1.0; mode = :buffer)
+    end
+
+    if cfg.feedback_alpha > 0.0
+        sync_kinetic_to_fluid!(sim; alpha = cfg.feedback_alpha)
+    end
+    return nothing
+end
+
 function step!(sim::CoupledSimulation, dt::Real)
     dt_f = Float64(dt)
     @timeit sim.timer "step!" begin
         cfg = sim.config
-        if cfg.time_interp_mhd
-            snapshot_fluid_state!(sim.snapshot, sim.primary)
-        end
-        advance!(sim.primary, dt_f)
-        fill_ghost_cells!(sim.primary, sim.primary.time)
-        if cfg.time_interp_mhd
-            sim.snapshot.t1 = sim.primary.time
-        end
-
-        n_sub = cfg.n_subcycles
-        if cfg.subcycle_mode === :auto
-            dt_kin_prim = compute_kinetic_dt(sim)
-            if isfinite(dt_kin_prim) && dt_kin_prim > 0.0
-                n_auto = ceil(Int, dt_f / dt_kin_prim)
-                n_sub = max(n_sub, n_auto)
+        if cfg.splitting === :strang
+            dt_half = 0.5 * dt_f
+            advance!(sim.primary, dt_half)
+            fill_ghost_cells!(sim.primary, sim.primary.time)
+            if cfg.time_interp_mhd
+                snapshot_fluid_state!(sim.snapshot, sim.primary)
+                sim.snapshot.t1 = sim.primary.time
             end
-        end
-        n_sub = max(1, n_sub)
 
-        sub_dt_kin = (dt_f / n_sub) * sim.unit_bridge.s_t
-        for sub in 1:n_sub
-            t_frac = sub / n_sub
-            sync_fluid_to_kinetic_fields!(sim, t_frac; overwrite_all = false)
-            advance_kinetic_substep!(sim, sub_dt_kin, t_frac)
-        end
+            _advance_kinetic_subcycles!(sim, dt_f)
 
-        if cfg.buffer_refresh_interval > 0 && ((sim.step + 1) % cfg.buffer_refresh_interval == 0)
-            sync_fluid_to_kinetic_state!(sim, 1.0; mode = :buffer)
-        end
+            advance!(sim.primary, dt_half)
+            fill_ghost_cells!(sim.primary, sim.primary.time)
+            invalidate_snapshot!(sim.snapshot)
+        else
+            if cfg.time_interp_mhd
+                snapshot_fluid_state!(sim.snapshot, sim.primary)
+            end
+            advance!(sim.primary, dt_f)
+            fill_ghost_cells!(sim.primary, sim.primary.time)
+            if cfg.time_interp_mhd
+                sim.snapshot.t1 = sim.primary.time
+            end
 
-        if cfg.feedback_alpha > 0.0
-            sync_kinetic_to_fluid!(sim; alpha = cfg.feedback_alpha)
+            _advance_kinetic_subcycles!(sim, dt_f)
         end
 
         sim.time = simulation_time(sim.primary)

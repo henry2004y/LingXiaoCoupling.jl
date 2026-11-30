@@ -15,6 +15,7 @@ Configuration parameters controlling shared-`AMReX.AmrCore` multi-solver couplin
 - `coupling_levels::Symbol`: `:all` (full AMR hierarchy masked) or `:finest` (AMR level-embedded on `finest_level`).
 - `min_coupling_level::Int`: explicit minimum AMR level when `coupling_levels === :range` or override (`0` by default).
 - `sponge_rate::Float64`: buffer relaxation rate (`0 <= rate <= 1`) for explicit EM boundary wave damping.
+- `splitting::Symbol`: operator-splitting order for fluid–kinetic coupling (`:lie` or `:strang`).
 """
 Base.@kwdef struct CouplingConfig
     feedback_alpha::Float64 = 1.0
@@ -30,6 +31,7 @@ Base.@kwdef struct CouplingConfig
     coupling_levels::Symbol = :all
     min_coupling_level::Int = 0
     sponge_rate::Float64 = 0.0
+    splitting::Symbol = :lie
 end
 
 function validate_coupling_config(cfg::CouplingConfig)
@@ -51,5 +53,7 @@ function validate_coupling_config(cfg::CouplingConfig)
         throw(ArgumentError("CouplingConfig: min_coupling_level must be >= 0, got $(cfg.min_coupling_level)"))
     0.0 <= cfg.sponge_rate <= 1.0 ||
         throw(ArgumentError("CouplingConfig: sponge_rate must be in [0, 1], got $(cfg.sponge_rate)"))
+    cfg.splitting in (:lie, :strang) ||
+        throw(ArgumentError("CouplingConfig: splitting must be :lie or :strang, got $(repr(cfg.splitting))"))
     return cfg
 end

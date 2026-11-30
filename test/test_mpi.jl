@@ -1,5 +1,6 @@
 using AMReX: AMReX
-using LingXiaoBase: AbstractGeoShape, Bit, BoxShape, simulation_step, simulation_time
+using LingXiaoBase: AbstractGeoShape, Bit, BoxShape, DynamicRegionShape, simulation_step,
+    simulation_time
 using LingXiaoCoupling
 using LingXiaoFluid: AmrConfig, BCConfig, BC_PERIODIC, FLUX_RUSANOV, FluidGrid, FluidSolver,
     GridConfig, LIMITER_MINMOD, MhdEq, MhdPhysics, SolverConfig, init_state!, n_levels
@@ -259,6 +260,71 @@ try
                 @test ok_h
                 Int(AMReX.parallel_myproc()) == 0 && println("LingXiaoCoupling Hermite MPI test passed on $(Int(AMReX.parallel_nprocs())) ranks.")
             end
+        end
+
+        @testset "LingXiaoCoupling 2-Rank MPI Dynamic Region & Load Balance (M2B)" begin
+            nprocs = Int(AMReX.parallel_nprocs())
+            gcfg_d = GridConfig(
+                n_cells = (16, 16, 1),
+                prob_lo = (0.0, 0.0, 0.0),
+                prob_hi = (1.0, 1.0, 1.0),
+                is_periodic = (true, true, true),
+                max_level = 0,
+                max_grid_size = 8,
+                blocking_factor = 4,
+                n_ghost = 2,
+            )
+            fg_d = FluidGrid(gcfg_d)
+            fl_d = FluidSolver(
+                fg_d, MhdPhysics(MhdEq; gamma = 5.0 / 3.0);
+                solver_cfg = SolverConfig(flux = FLUX_RUSANOV, limiter = LIMITER_MINMOD, cfl = 0.4),
+                bc_cfg = BCConfig(
+                    xlo = BC_PERIODIC, xhi = BC_PERIODIC,
+                    ylo = BC_PERIODIC, yhi = BC_PERIODIC,
+                    zlo = BC_PERIODIC, zhi = BC_PERIODIC,
+                ),
+            )
+            init_state!(
+                fl_d,
+                (x, y, z) -> (1.0, 0.0, 0.0, 0.0, 0.0, tanh((x - 0.25) / 0.05), 0.0, 0.5);
+                is_primitive = true,
+            )
+            jdet = CurrentDensityDetector(; threshold = 2.0, relative = true)
+            boxes = detect_kinetic_boxes(fl_d, jdet; pad_cells = 0)
+            n_lo = Int(round(Float64(AMReX.parallel_reduce_min_real(Float64(length(boxes))))))
+            n_hi = Int(round(Float64(AMReX.parallel_reduce_max_real(Float64(length(boxes))))))
+            @test n_lo == n_hi
+            @test length(boxes) >= 1
+
+            dyn = DynamicRegionShape(boxes)
+            sp_d = [
+                SpeciesConfig(
+                    name = "proton", charge = 1.0, mass = 1.0, ppc = (2, 2, 1),
+                    density = 1.0, u_bulk = (0.0, 0.0, 0.0), u_th = (0.02, 0.02, 0.02),
+                ),
+            ]
+            csim_d = CoupledMhdPicSimulation(
+                fl_d, sp_d;
+                pic_shapes = (dyn,),
+                buffer_width = 0.0625,
+                config = CouplingConfig(feedback_alpha = 0.5, init_region_only = true, prune_exterior_particles = true),
+            )
+            stats = compute_load_imbalance(csim_d)
+            @test stats.imbalance >= 1.0
+            @test stats.max_load >= stats.mean_load >= stats.min_load
+
+            did_rebal = rebalance_coupled!(csim_d; method = :knapsack, threshold = 0.0)
+            @test did_rebal == (nprocs > 1)
+            @test step!(csim_d, 0.001) == 0.001
+            @test Int(AMReX.total_number_of_particles(csim_d.pic.species[1].pc)) > 0
+            ok_d = true
+            AMReX.each_fab(csim_d.fluid.state_new[1]) do _, vbx, arr
+                rx, ry, rz = AMReX.bounds(vbx)
+                for k in rz, j in ry, i in rx, c in 1:8
+                    isfinite(arr[i, j, k, c]) || (ok_d = false)
+                end
+            end
+            @test ok_d
         end
     end
 finally

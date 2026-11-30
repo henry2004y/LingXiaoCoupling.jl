@@ -12,9 +12,10 @@ using Exosphere: Exosphere
 using IonosphereElectrodynamics: AbstractIonosphereFieldModel, DipoleFieldModel, IonosphereSolver,
     eval_B0, solve_ionosphere!
 using LingXiaoBase: AbstractAMReXGrid, AbstractCoupledSimulation, AbstractGeoShape,
-    AbstractPlasmaUnits, AbstractUnitSystem, Bit, HermiteUnits, HybridUnits, LingXiaoBase,
-    MhdUnits, NormalizedUnits, PhysicalUnits, amr_core, grid, mark_region_bits!,
-    ndim_spatial, signed_distance, simulation_time, sync_region_bits!
+    AbstractPlasmaUnits, AbstractRegionDetector, AbstractUnitSystem, Bit, BoxShape,
+    DynamicRegionShape, HermiteUnits, HybridUnits, LingXiaoBase, MhdUnits, NormalizedUnits,
+    PhysicalUnits, amr_core, grid, mark_region_bits!, ndim_spatial, rebuild_status_masks!,
+    set_boxes!, signed_distance, simulation_time, sync_region_bits!
 import LingXiaoBase: couple!, primary_solver, regrid_coupled!, secondary_solver, step!
 using LingXiaoFluid: LingXiaoFluid, AbstractEquation, AbstractSingleFluidMhd, BCConfig, BC_FIXED, BC_FLOAT,
     BC_INFLOW, BC_PERIODIC, BC_REFLECT, BC_VARY, FiveMomentEq, FiveMomentPhysics, FluidGrid,
@@ -22,8 +23,8 @@ using LingXiaoFluid: LingXiaoFluid, AbstractEquation, AbstractSingleFluidMhd, BC
     OuterBCType, RusanovFlux, SixMomentEq, SixMomentPhysics, TenMomentEq, TenMomentPhysics,
     advance!, average_down!, eval_b0, fill_ghost_cells!, has_b0, iBx, iBy, iBz, iEx, iEy, iEz,
     iFluidMx, iFluidMy, iFluidMz, iFluidP, iFluidPpar, iFluidPxx, iFluidPxy, iFluidPxz, iFluidPyy,
-    iFluidPyz, iFluidPzz, iFluidRho, iP, iPe, iPpar, iRho, iRhoUx, iRhoUy, iRhoUz, regrid!,
-    use_aniso, use_pe
+    iFluidPyz, iFluidPzz, iFluidRho, iP, iPe, iPpar, iRho, iRhoUx, iRhoUy, iRhoUz, nface_comp,
+    nfluid, nflux, nvar, regrid!, use_aniso, use_b, use_pe
 import LingXiaoFluid: FluidExosphereSource, FluidIonosphereCoupler, apply_exosphere_sources!,
     extract_pic_coupling_state!, inject_pic_feedback!, mark_pic_region!
 using LingXiaoIO: LingXiaoIO
@@ -39,7 +40,7 @@ using LingXiaoPIC: LingXiaoPIC, BC_CONDUCTING, BC_INFLOW as PIC_BC_INFLOW, BC_OU
     eval_b0 as eval_pic_b0, explicit_cfl_dt, iMx_, iMy_, iMz_, iPxx_, iPxy_, iPxz_, iPyy_, iPyz_,
     iPzz_, iRho_, init_electron_pressure!, init_particles_maxwellian!, mark_node_region_bits!,
     polytropic_closure, populate_cells_from_arrays!, prune_and_refresh_buffer_particles!,
-    reallocate_fields!, rebuild_status_masks!, save_current_moments_to_prev!, step_explicit_pic!,
+    reallocate_fields!, save_current_moments_to_prev!, step_explicit_pic!,
     step_hybrid!, step_implicit_pic!, sum_all_species_moments!, sum_explicit_species_moments!,
     sum_implicit_species_moments!
 using PrecompileTools: @compile_workload, @setup_workload
@@ -54,6 +55,7 @@ include("fv_dg_ops.jl")
 include("mhd_pic.jl")
 include("mhd_fullpic.jl")
 include("space_weather.jl")
+include("dynamic_region.jl")
 include("io.jl")
 
 """
@@ -88,6 +90,9 @@ export mark_pic_region!, extract_pic_coupling_state!, inject_pic_feedback!
 export sync_fluid_to_pic!, sync_pic_to_fluid!
 export CoupledIonosphereManager, attach_coupled_ionosphere!, extract_coupled_fac!,
     update_coupled_ionosphere!, configure_coupled_exosphere!, step_coupled_exosphere!
+export CurrentDensityDetector, MagneticShearDetector, PressureGradientDetector,
+    CompositeDetector, FunctionDetector, detect_kinetic_boxes, update_dynamic_region!,
+    LoadBalanceWeights, compute_box_costs, compute_load_imbalance, rebalance_coupled!
 export step!, save_checkpoint!, load_checkpoint!, get_timer, reset_timer!, print_timer
 
 @setup_workload begin
