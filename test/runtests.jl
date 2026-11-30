@@ -1093,6 +1093,46 @@ end
                 @test n_levels(cs_grow.secondary.grid) == 2
                 @test step!(cs_grow, 0.001) == 0.001
             end
+
+            @testset "Coupled Rank-Independent Checkpoint / Restart (M2A)" begin
+                sim1 = _make_coupled_sim(; max_level = 0)
+                step!(sim1, 0.001)
+
+                mktempdir() do tmpdir
+                    chk_dir = joinpath(tmpdir, "coupled_chk")
+                    save_checkpoint!(sim1, chk_dir)
+                    @test isfile(joinpath(chk_dir, "Header"))
+                    @test isfile(joinpath(chk_dir, "fluid", "Header"))
+                    @test isfile(joinpath(chk_dir, "fluid", "AMRHierarchy"))
+                    @test isfile(joinpath(chk_dir, "kinetic", "Header"))
+                    @test isfile(joinpath(chk_dir, "kinetic", "AMRHierarchy"))
+
+                    sim2 = _make_coupled_sim(; max_level = 0, max_grid_size = 16)
+                    load_checkpoint!(sim2, chk_dir)
+                    @test sim2.step == sim1.step
+                    @test sim2.time ≈ sim1.time atol = 1.0e-14
+                    @test shared_amr(sim2) === sim2.pic.grid.amr
+
+                    # Advance both continuous sim1 and restored sim2 one more step and verify parity
+                    step!(sim1, 0.001)
+                    step!(sim2, 0.001)
+                    @test sim2.step == sim1.step
+                    @test sim2.time ≈ sim1.time atol = 1.0e-14
+                    @test isapprox(
+                        AMReX.norm0(sim2.fluid.state_new[1], 0, 0),
+                        AMReX.norm0(sim1.fluid.state_new[1], 0, 0);
+                        rtol = 1.0e-12,
+                    )
+                    @test isapprox(
+                        LingXiaoPIC.calc_B_energy(sim2.pic.grid, sim2.pic.center_B),
+                        LingXiaoPIC.calc_B_energy(sim1.pic.grid, sim1.pic.center_B);
+                        rtol = 1.0e-12,
+                    )
+                    cb = LingXiaoCoupling.coupled_checkpoint_callback(joinpath(tmpdir, "cb_chk"); dn = 1)
+                    cb(sim2)
+                    @test isfile(joinpath(tmpdir, "cb_chk_000002", "Header"))
+                end
+            end
         end
     finally
         GC.gc()

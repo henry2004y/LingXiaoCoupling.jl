@@ -2,14 +2,15 @@ module LingXiaoCouplingBoltzXExt
 
 using AMReX: AMReX, cell_center, n_levels
 using LingXiaoBase: AbstractGeoShape, Bit, LingXiaoBase, reallocate_fields!, step!
-using LingXiaoBoltzX: DGGrid, DGHybridFields, Simulation as BoltzXSimulation,
+using LingXiaoBoltzX: LingXiaoBoltzX, DGGrid, DGHybridFields, Simulation as BoltzXSimulation,
     average_down_dg_fields!, average_down_dg_vlasov!, compute_moments!,
     compute_multispecies_moments!, compute_ohm_electric_field!, compute_pressure_moments!,
     compute_vlasov_dt, copy_vlasov_overlap!, fill_field_ghosts!, prolongate_dg_fields!,
     prolongate_vlasov_from_coarse!, set_cells_maxwellian!
 import LingXiaoCoupling: CoupledMhdBoltzXSimulation, CoupledSimulation, CouplingConfig,
-    CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!, _mhd_bulk_state,
-    _mhd_pe_value, _mhd_pi_value, active_coupling_levels, advance_kinetic_substep!,
+    CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!,
+    _load_secondary_checkpoint!, _mhd_bulk_state, _mhd_pe_value, _mhd_pi_value,
+    _save_secondary_checkpoint!, active_coupling_levels, advance_kinetic_substep!,
     build_unit_bridge, compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!,
     mark_coupling_region!, regrid_coupled!, regrid_secondary!,
     sync_fluid_to_kinetic_fields!, sync_fluid_to_kinetic_state!, sync_kinetic_to_fluid!,
@@ -1267,6 +1268,14 @@ function regrid_secondary!(
 
     sync_fluid_to_kinetic_fields!(sim, 1.0; overwrite_all = !preserve)
     return sim
+end
+
+function _save_secondary_checkpoint!(secondary::BoltzXSimulation, dir::AbstractString)
+    return LingXiaoBoltzX.save_checkpoint(dir, secondary)
+end
+
+function _load_secondary_checkpoint!(secondary::BoltzXSimulation, dir::AbstractString)
+    return LingXiaoBoltzX.load_checkpoint!(dir, secondary; restore_hierarchy = false)
 end
 
 end # module LingXiaoCouplingBoltzXExt

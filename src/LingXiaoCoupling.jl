@@ -13,7 +13,7 @@ using LingXiaoBase: AbstractAMReXGrid, AbstractCoupledSimulation, AbstractGeoSha
     MhdUnits, NormalizedUnits, PhysicalUnits, amr_core, grid, mark_region_bits!,
     ndim_spatial, signed_distance, simulation_time, sync_region_bits!
 import LingXiaoBase: couple!, primary_solver, regrid_coupled!, secondary_solver, step!
-using LingXiaoFluid: AbstractEquation, AbstractSingleFluidMhd, BCConfig, BC_FIXED, BC_FLOAT,
+using LingXiaoFluid: LingXiaoFluid, AbstractEquation, AbstractSingleFluidMhd, BCConfig, BC_FIXED, BC_FLOAT,
     BC_INFLOW, BC_PERIODIC, BC_REFLECT, BC_VARY, FiveMomentEq, FiveMomentPhysics, FluidGrid,
     FluidSolver, HlldFlux, Mc3Limiter, McLimiter, MhdEq, MhdPhysics, MinmodLimiter, MultiIonEq,
     OuterBCType, RusanovFlux, SixMomentEq, SixMomentPhysics, TenMomentEq, TenMomentPhysics,
@@ -22,7 +22,8 @@ using LingXiaoFluid: AbstractEquation, AbstractSingleFluidMhd, BCConfig, BC_FIXE
     iFluidPyz, iFluidPzz, iFluidRho, iP, iPe, iPpar, iRho, iRhoUx, iRhoUy, iRhoUz, regrid!,
     use_aniso, use_pe
 import LingXiaoFluid: extract_pic_coupling_state!, inject_pic_feedback!, mark_pic_region!
-using LingXiaoPIC: BC_CONDUCTING, BC_INFLOW as PIC_BC_INFLOW, BC_OUTFLOW,
+using LingXiaoIO: LingXiaoIO
+using LingXiaoPIC: LingXiaoPIC, BC_CONDUCTING, BC_INFLOW as PIC_BC_INFLOW, BC_OUTFLOW,
     BC_PERIODIC as PIC_BC_PERIODIC, BC_FIXED as PIC_BC_FIXED, BODY_LINETIED, BODY_NONE,
     DipoleB0, ExplicitPICSimulation, ExplicitSolverConfig, FieldBCConfig, FieldBCType,
     GridConfig, HybridSimulation, HybridSolverConfig, ImplicitPICSimulation, ImplicitSolverConfig,
@@ -47,6 +48,7 @@ include("interface.jl")
 include("fv_dg_ops.jl")
 include("mhd_pic.jl")
 include("mhd_fullpic.jl")
+include("io.jl")
 
 """
     CoupledMhdBoltzXSimulation(fluid::FluidSolver; kwargs...)
@@ -78,7 +80,7 @@ export CoupledMhdPicSimulation, MhdFullPicAdapterState, CoupledMhdImplicitPicSim
     CoupledMhdExplicitPicSimulation, CoupledMhdBoltzXSimulation, CoupledMhdHermiteSimulation
 export mark_pic_region!, extract_pic_coupling_state!, inject_pic_feedback!
 export sync_fluid_to_pic!, sync_pic_to_fluid!
-export step!, get_timer, reset_timer!, print_timer
+export step!, save_checkpoint!, load_checkpoint!, get_timer, reset_timer!, print_timer
 
 @setup_workload begin
     @compile_workload begin

@@ -3,17 +3,18 @@ module LingXiaoCouplingHermiteExt
 using AMReX: AMReX, cell_center, n_levels
 using LingXiaoBase: AbstractGeoShape, AbstractUnitSystem, Bit, reallocate_fields!, step!
 import LingXiaoCoupling: CoupledMhdHermiteSimulation, CoupledSimulation, CouplingConfig,
-    CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!, _mhd_bulk_state,
-    _mhd_pe_value, _mhd_pi_value, _mhd_val, active_coupling_levels, advance_kinetic_substep!, build_unit_bridge,
-    compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!, mark_coupling_region!,
-    regrid_coupled!, regrid_secondary!, sync_fluid_to_kinetic_fields!,
-    sync_fluid_to_kinetic_state!, sync_kinetic_to_fluid!, validate_coupling_config,
-    verify_shared_grid
+    CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!,
+    _load_secondary_checkpoint!, _mhd_bulk_state, _mhd_pe_value, _mhd_pi_value, _mhd_val,
+    _save_secondary_checkpoint!, active_coupling_levels, advance_kinetic_substep!,
+    build_unit_bridge, compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!,
+    mark_coupling_region!, regrid_coupled!, regrid_secondary!,
+    sync_fluid_to_kinetic_fields!, sync_fluid_to_kinetic_state!, sync_kinetic_to_fluid!,
+    validate_coupling_config, verify_shared_grid
 using LingXiaoFluid: AbstractSingleFluidMhd, FluidSolver, MultiIonEq, average_down!,
     eval_b0, fill_ghost_cells!, has_b0, iBx, iBy, iBz, iFluidMx, iFluidMy, iFluidMz,
     iFluidP, iFluidRho, iP, iPe, iPpar, iRho, iRhoUx, iRhoUy, iRhoUz, regrid!, use_aniso,
     use_pe
-using LingXiaoHermite: HermiteGrid, HermiteSimulation, HermiteSpecies,
+using LingXiaoHermite: LingXiaoHermite, HermiteGrid, HermiteSimulation, HermiteSpecies,
     KoshkarovCubicCollisions, NoCollisions, compute_cfl_dt, compute_moments!,
     extract_hermite_moments!, fill_em_ghosts!, fill_maxwellian_1d_coeffs!
 using TimerOutputs: TimerOutput, @timeit
@@ -1177,6 +1178,14 @@ function regrid_secondary!(
     empty!(state.old_em)
     empty!(state.old_species_C)
     return sim
+end
+
+function _save_secondary_checkpoint!(secondary::HermiteSimulation, dir::AbstractString)
+    return LingXiaoHermite.save_checkpoint(dir, secondary)
+end
+
+function _load_secondary_checkpoint!(secondary::HermiteSimulation, dir::AbstractString)
+    return LingXiaoHermite.load_checkpoint!(dir, secondary; restore_hierarchy = false)
 end
 
 end # module LingXiaoCouplingHermiteExt
