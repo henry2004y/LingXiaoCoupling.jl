@@ -117,15 +117,21 @@ function mark_coupling_region!(
         region::CouplingRegion;
         active_bit::Integer = Bit.iKineticActive_,
         buffer_bit::Integer = Bit.iKineticBuffer_,
+        levels::AbstractVector{Int} = 0:(n_levels(g) - 1),
     )
     ndim = hasfield(typeof(g), :ndim) ? Int(getfield(g, :ndim)) : ndim_spatial(g)
-    mark_region_bits!(
-        cs, g, region.shapes;
-        buffer_width = region.buffer_width,
-        ndim = ndim,
-        active_bit = active_bit,
-        buffer_bit = buffer_bit,
-    )
+    ab = Int32(active_bit)
+    bb = Int32(buffer_bit)
+    for lev in 0:(n_levels(g) - 1)
+        shs = (lev in levels) ? region.shapes : ()
+        mark_region_bits!(
+            cs[lev + 1], AMReX.geometry(g, lev), shs;
+            buffer_width = region.buffer_width,
+            ndim = ndim,
+            active_bit = ab,
+            buffer_bit = bb,
+        )
+    end
     return cs
 end
 
@@ -136,8 +142,12 @@ function mark_coupling_region!(
         region::CouplingRegion;
         active_bit::Integer = Bit.iKineticActive_,
         buffer_bit::Integer = Bit.iKineticBuffer_,
+        levels::AbstractVector{Int} = 0:(n_levels(g) - 1),
     )
-    mark_coupling_region!(primary_cs, g, region; active_bit = active_bit, buffer_bit = buffer_bit)
+    mark_coupling_region!(
+        primary_cs, g, region;
+        active_bit = active_bit, buffer_bit = buffer_bit, levels = levels,
+    )
     mask = (Int32(1) << active_bit) | (Int32(1) << buffer_bit)
     sync_region_bits!(secondary_cs, primary_cs, g; mask = mask)
     return primary_cs

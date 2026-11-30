@@ -4,7 +4,7 @@ using AMReX: AMReX, cell_center, n_levels
 using LingXiaoBase: AbstractGeoShape, AbstractUnitSystem, Bit, reallocate_fields!, step!
 import LingXiaoCoupling: CoupledMhdHermiteSimulation, CoupledSimulation, CouplingConfig,
     CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!, _mhd_bulk_state,
-    _mhd_pe_value, _mhd_pi_value, _mhd_val, advance_kinetic_substep!, build_unit_bridge,
+    _mhd_pe_value, _mhd_pi_value, _mhd_val, active_coupling_levels, advance_kinetic_substep!, build_unit_bridge,
     compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!, mark_coupling_region!,
     regrid_coupled!, regrid_secondary!, sync_fluid_to_kinetic_fields!,
     sync_fluid_to_kinetic_state!, sync_kinetic_to_fluid!, validate_coupling_config,
@@ -135,7 +135,10 @@ function CoupledSimulation(
         AMReX.JlMultiFabAllocated[], MhdTimeSnapshot(), state,
         fluid.time, fluid.step, TimerOutput("LingXiaoCoupling"),
     )
-    mark_coupling_region!(fluid.grid.cell_status, fluid.grid, reg)
+    mark_coupling_region!(
+        fluid.grid.cell_status, fluid.grid, reg;
+        levels = active_coupling_levels(fluid.grid, config),
+    )
     _ensure_sdf_weights!(sim.sdf_weights, fluid.grid, reg)
     if init_fields
         sync_fluid_to_kinetic_fields!(sim, 1.0; overwrite_all = true)
@@ -806,7 +809,7 @@ function advance_kinetic_substep!(
     snap = sim.snapshot
     cfg = sim.config
     bridge = sim.unit_bridge
-    dt_H = Float64(dt_kin) * bridge.s_t
+    dt_H = Float64(dt_kin)
 
     if isempty(sim.region.shapes)
         step!(hsim; dt = dt_H)
@@ -926,6 +929,9 @@ function sync_kinetic_to_fluid!(
         )
 
         lev = hgrid.coupling_level
+        if !(lev in active_coupling_levels(fgrid, sim.config))
+            return sim
+        end
         L = lev + 1
         cs = fgrid.cell_status[L]
         u_mf = fluid.state_new[L]
@@ -1136,7 +1142,10 @@ function regrid_secondary!(
     state = sim.adapter_state
 
     reallocate_fields!(hsim)
-    mark_coupling_region!(fluid.grid.cell_status, fluid.grid, sim.region)
+    mark_coupling_region!(
+        fluid.grid.cell_status, fluid.grid, sim.region;
+        levels = active_coupling_levels(fluid.grid, sim.config),
+    )
     sync_fluid_to_kinetic_state!(sim, 1.0; mode = :init)
     sync_fluid_to_kinetic_fields!(sim, 1.0; overwrite_all = true)
 

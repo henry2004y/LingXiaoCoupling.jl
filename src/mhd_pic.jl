@@ -112,7 +112,6 @@ mutable struct CoupledMhdPicSimulation{
     sdf_weights::Vector{AMReX.JlMultiFabAllocated}
     const snapshot::MhdTimeSnapshot
     const adapter_state::MhdPicAdapterState
-    feedback_alpha::Float64
     time::Float64
     step::Int
     const timer::TimerOutput
@@ -129,6 +128,8 @@ Base.@constprop :aggressive @inline function Base.getproperty(
         return getfield(sim, :adapter_state).coupling_B
     elseif sym === :coupling_moments
         return getfield(sim, :adapter_state).coupling_moments
+    elseif sym === :feedback_alpha
+        return getfield(sim, :config).feedback_alpha
     elseif sym === :primary
         return getfield(sim, :fluid)
     elseif sym === :secondary
@@ -255,7 +256,6 @@ function CoupledMhdPicSimulation(
         AMReX.JlMultiFabAllocated[],
         MhdTimeSnapshot(),
         state,
-        Float64(cfg.feedback_alpha),
         fluid.time,
         fluid.step,
         TimerOutput("LingXiaoCoupling"),
@@ -319,7 +319,10 @@ function CoupledSimulation(
         AMReX.JlMultiFabAllocated[], MhdTimeSnapshot(), MhdPicAdapterState(),
         fluid.time, fluid.step, TimerOutput("LingXiaoCoupling"),
     )
-    mark_coupling_region!(fluid.grid.cell_status, pic.grid.cell_status, fluid.grid, reg)
+    mark_coupling_region!(
+        fluid.grid.cell_status, pic.grid.cell_status, fluid.grid, reg;
+        levels = active_coupling_levels(fluid.grid, config),
+    )
     _ensure_sdf_weights!(sim.sdf_weights, fluid.grid, reg)
     if init_fields
         sync_fluid_to_kinetic_fields!(sim, 1.0; overwrite_all = true)
@@ -339,7 +342,8 @@ function mark_pic_region!(coupled::CoupledMhdPicSimulation)
         coupled.fluid.grid.cell_status,
         coupled.pic.grid.cell_status,
         coupled.fluid.grid,
-        coupled.region,
+        coupled.region;
+        levels = active_coupling_levels(coupled.fluid.grid, coupled.config),
     )
     _ensure_sdf_weights!(coupled.sdf_weights, coupled.fluid.grid, coupled.region)
     return coupled
@@ -462,9 +466,12 @@ function _copy_fluid_B_to_pic_fab!(
         phys::Phys, ::Type{Eq},
         s_B::Float64, t_frac::Float64,
         has_snap::Bool, has_fluid_b0::Bool, has_pic_b0::Bool, overwrite_all::Bool,
+        sponge_rate::Float64 = 0.0,
     ) where {Eq, Phys}
+    use_sponge = !overwrite_all && sponge_rate > 0.0
     @inbounds for k in rz, j in ry, i in rx
-        if overwrite_all || !Bit.is_kinetic_active(cs_arr[i, j, k, 1])
+        st = cs_arr[i, j, k, 1]
+        if overwrite_all || !Bit.is_kinetic_active(st)
             b0f = has_fluid_b0 ? eval_b0(phys, cell_center(plo, dx, i, j, k)...) : (0.0, 0.0, 0.0)
             bx1 = _mhd_val(u0_arr, u1_arr, i, j, k, iBx(Eq), t_frac, has_snap) + b0f[1]
             by1 = _mhd_val(u0_arr, u1_arr, i, j, k, iBy(Eq), t_frac, has_snap) + b0f[2]
@@ -472,9 +479,19 @@ function _copy_fluid_B_to_pic_fab!(
             b0p1 = has_pic_b0 ? b0_arr[i, j, k, 1] : 0.0
             b0p2 = has_pic_b0 ? b0_arr[i, j, k, 2] : 0.0
             b0p3 = has_pic_b0 ? b0_arr[i, j, k, 3] : 0.0
-            dst_B[i, j, k, 1] = bx1 * s_B - b0p1
-            dst_B[i, j, k, 2] = by1 * s_B - b0p2
-            dst_B[i, j, k, 3] = bz1 * s_B - b0p3
+            tb1 = bx1 * s_B - b0p1
+            tb2 = by1 * s_B - b0p2
+            tb3 = bz1 * s_B - b0p3
+            if use_sponge && Bit.is_kinetic_buffer(st)
+                om = 1.0 - sponge_rate
+                dst_B[i, j, k, 1] = om * dst_B[i, j, k, 1] + sponge_rate * tb1
+                dst_B[i, j, k, 2] = om * dst_B[i, j, k, 2] + sponge_rate * tb2
+                dst_B[i, j, k, 3] = om * dst_B[i, j, k, 3] + sponge_rate * tb3
+            else
+                dst_B[i, j, k, 1] = tb1
+                dst_B[i, j, k, 2] = tb2
+                dst_B[i, j, k, 3] = tb3
+            end
         end
     end
     return nothing
@@ -484,12 +501,19 @@ function _copy_fluid_Pe_to_pic_fab!(
         dst_Pe, u1_arr, u0_arr, cs_arr,
         rx, ry, rz,
         ::Type{Eq}, s_P::Float64, te_ti::Float64, t_frac::Float64,
-        has_snap::Bool, overwrite_all::Bool,
+        has_snap::Bool, overwrite_all::Bool, sponge_rate::Float64 = 0.0,
     ) where {Eq}
+    use_sponge = !overwrite_all && sponge_rate > 0.0
     @inbounds for k in rz, j in ry, i in rx
-        if overwrite_all || !Bit.is_kinetic_active(cs_arr[i, j, k, 1])
+        st = cs_arr[i, j, k, 1]
+        if overwrite_all || !Bit.is_kinetic_active(st)
             _, _, _, _, _, _, _, p, pe = _mhd_bulk_state(u0_arr, u1_arr, i, j, k, t_frac, has_snap, Eq)
-            dst_Pe[i, j, k, 1] = _mhd_pe_value(p, pe, Eq, te_ti) * s_P
+            tpe = _mhd_pe_value(p, pe, Eq, te_ti) * s_P
+            if use_sponge && Bit.is_kinetic_buffer(st)
+                dst_Pe[i, j, k, 1] = (1.0 - sponge_rate) * dst_Pe[i, j, k, 1] + sponge_rate * tpe
+            else
+                dst_Pe[i, j, k, 1] = tpe
+            end
         end
     end
     return nothing
@@ -539,13 +563,13 @@ function _sync_fluid_to_hybrid_fields_core!(
                 _copy_fluid_B_to_pic_fab!(
                     dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
                     rx, ry, rz, plo, dx, phys, Eq,
-                    s_B, t_frac, has_snap, has_fluid_b0, has_pic_b0, overwrite_all,
+                    s_B, t_frac, has_snap, has_fluid_b0, has_pic_b0, overwrite_all, cfg.sponge_rate,
                 )
                 if use_pe_eq
                     pe_arr = AMReX.array4(cPe, mfi)
                     _copy_fluid_Pe_to_pic_fab!(
                         pe_arr, u1_arr, u0_arr, cs_arr, rx, ry, rz,
-                        Eq, s_P, te_ti, t_frac, has_snap, overwrite_all,
+                        Eq, s_P, te_ti, t_frac, has_snap, overwrite_all, cfg.sponge_rate,
                     )
                 end
             end
@@ -795,7 +819,7 @@ function _pin_hybrid_stage_B!(
         _copy_fluid_B_to_pic_fab!(
             dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
             rx, ry, rz, plo, dx, phys, Eq,
-            s_B, t_frac, has_snap, has_fb0, has_pic_b0, false,
+            s_B, t_frac, has_snap, has_fb0, has_pic_b0, false, cfg.sponge_rate,
         )
     end
     AMReX.fill_boundary!(mf, AMReX.geometry(pgrid, lev))
@@ -1207,7 +1231,7 @@ function _sync_hybrid_to_fluid_core!(
         nspec = length(pic.species)
         itot = nspec + 1
 
-        for lev in 0:(nlev - 1)
+        for lev in active_coupling_levels(fgrid, cfg)
             dst_u = fluid.state_new[lev + 1]
             cB = pic.center_B[lev + 1]
             nMom = pic.node_plasma[itot][lev + 1]
@@ -1440,16 +1464,13 @@ function _restore_active_cell_mfs!(
                 old_geoms[lev], new_geom, rr, AMReX.CellConservativeLinear,
             )
         elseif old_nlev >= 1
-            # Newly created finer level: prolongate from coarsest available old level - 1
-            clev = old_nlev - 1
+            # Newly created finer level: prolongate from parent coarse level
             rr = Int32.(AMReX.ref_ratio_tuple(pgrid.amr, lev - 1))
-            AMReX.fill_patch_two_levels!(
-                dst_mfs[lev + 1], 0.0,
-                dst_mfs[lev], dst_mfs[lev + 1],
-                0, 0, ncomp,
-                AMReX.geometry(pgrid, lev - 1), new_geom, rr, AMReX.CellConservativeLinear,
+            AMReX.interp_from_coarse_to_fine!(
+                dst_mfs[lev], dst_mfs[lev + 1], 0, ncomp,
+                rr, AMReX.geometry(pgrid, lev - 1), new_geom, AMReX.CellConservativeLinear,
             )
-            _ = clev
+            AMReX.fill_boundary!(dst_mfs[lev + 1], new_geom)
         end
     end
     return nothing
@@ -1481,7 +1502,10 @@ function _regrid_hybrid_secondary!(
         state.coupling_moments = [allocate_cell_mf(pic.grid, lev, 5) for lev in 0:(nlev - 1)]
     end
 
-    mark_coupling_region!(fluid.grid.cell_status, pic.grid.cell_status, fluid.grid, region)
+    mark_coupling_region!(
+        fluid.grid.cell_status, pic.grid.cell_status, fluid.grid, region;
+        levels = active_coupling_levels(fluid.grid, cfg),
+    )
     empty!(sdf_weights)
     _ensure_sdf_weights!(sdf_weights, fluid.grid, region)
 

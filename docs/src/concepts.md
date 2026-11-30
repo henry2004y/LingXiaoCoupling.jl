@@ -58,7 +58,7 @@ Every solver pair implements [`CoupledSimulation`](@ref) and six generic hooks d
 | [`sync_kinetic_to_fluid!`](@ref) | Deposit/extract kinetic moments ($\rho, \mathbf{M}, P$, $P_e$, $P_\parallel$) + $\mathbf{B}$, relax into active true-leaf fluid cells, and run `average_down!` + `fill_ghost_cells!`. |
 | [`regrid_secondary!`](@ref) | Rebuild secondary MultiFabs/particles/patches after primary AMReX regridding, preserving active kinetic data on overlaps when enabled. |
 
-[`couple!`](@ref) also exposes single-stage synchronization (`:to_kinetic_fields`, `:to_kinetic_state`, `:to_fluid`, `:both`) for custom outer loops.
+[`couple!`](@ref) also exposes single-stage synchronization (`:fluid_to_kinetic`, `:kinetic_to_fluid`, `:both`) for custom outer loops.
 
 ## Unit Bridging & Normalization (`UnitBridge`)
 

@@ -9,15 +9,15 @@ using LingXiaoBoltzX: DGGrid, DGHybridFields, Simulation as BoltzXSimulation,
     prolongate_vlasov_from_coarse!, set_cells_maxwellian!
 import LingXiaoCoupling: CoupledMhdBoltzXSimulation, CoupledSimulation, CouplingConfig,
     CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!, _mhd_bulk_state,
-    _mhd_pe_value, _mhd_pi_value, advance_kinetic_substep!, build_unit_bridge,
-    compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!, mark_coupling_region!,
-    regrid_coupled!, regrid_secondary!, sync_fluid_to_kinetic_fields!,
-    sync_fluid_to_kinetic_state!, sync_kinetic_to_fluid!, validate_coupling_config,
-    verify_shared_grid
+    _mhd_pe_value, _mhd_pi_value, active_coupling_levels, advance_kinetic_substep!,
+    build_unit_bridge, compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!,
+    mark_coupling_region!, regrid_coupled!, regrid_secondary!,
+    sync_fluid_to_kinetic_fields!, sync_fluid_to_kinetic_state!, sync_kinetic_to_fluid!,
+    validate_coupling_config, verify_shared_grid
 using LingXiaoFluid: AbstractSingleFluidMhd, FluidSolver, MultiIonEq, average_down!,
     eval_b0, fill_ghost_cells!, has_b0, iBx, iBy, iBz, iFluidMx, iFluidMy, iFluidMz,
-    iFluidP, iFluidRho, iP, iPe, iPpar, iRho, iRhoUx, iRhoUy, iRhoUz, regrid!, use_aniso,
-    use_pe
+    iFluidP, iFluidRho, iP, iPe, iPpar, iRho, iRhoUx, iRhoUy, iRhoUz, nfluid,
+    regrid!, use_aniso, use_pe
 using TimerOutputs: TimerOutput, @timeit
 
 mutable struct MhdBoltzXAdapterState
@@ -180,7 +180,10 @@ function CoupledSimulation(
         AMReX.JlMultiFabAllocated[], MhdTimeSnapshot(), state,
         fluid.time, fluid.step, TimerOutput("LingXiaoCoupling"),
     )
-    mark_coupling_region!(fluid.grid.cell_status, fluid.grid, reg)
+    mark_coupling_region!(
+        fluid.grid.cell_status, fluid.grid, reg;
+        levels = active_coupling_levels(fluid.grid, config),
+    )
     _ensure_sdf_weights!(sim.sdf_weights, fluid.grid, reg)
     if init_fields
         sync_fluid_to_kinetic_fields!(sim, 1.0; overwrite_all = true)
@@ -700,6 +703,151 @@ function _fill_boltzx_seed_arrays!(
     return nothing
 end
 
+@inline function _bv_species_prim(
+        u0, u1, i::Int, j::Int, k::Int, t_frac::Float64, has_snap::Bool,
+        s_idx::Int, sp_mass::Float64, n_spec::Int, sum_mass::Float64, te_ti::Float64,
+        s_rho::Float64, s_v::Float64, s_P::Float64, ::Type{Eq},
+    ) where {Eq}
+    if Eq <: MultiIonEq && s_idx <= nfluid(Eq)
+        rho_f = max(1.0e-30, _bv_val(u0, u1, i, j, k, iFluidRho(Eq, s_idx), t_frac, has_snap))
+        inv_rf = inv(rho_f)
+        ux_f = _bv_val(u0, u1, i, j, k, iFluidMx(Eq, s_idx), t_frac, has_snap) * inv_rf
+        uy_f = _bv_val(u0, u1, i, j, k, iFluidMy(Eq, s_idx), t_frac, has_snap) * inv_rf
+        uz_f = _bv_val(u0, u1, i, j, k, iFluidMz(Eq, s_idx), t_frac, has_snap) * inv_rf
+        p_f = max(0.0, _bv_val(u0, u1, i, j, k, iFluidP(Eq, s_idx), t_frac, has_snap))
+        n_v = (rho_f * s_rho) / max(1.0e-30, sp_mass)
+        vt_v = sqrt(max(1.0e-12, (p_f * s_P) / max(1.0e-30, rho_f * s_rho)))
+        return n_v, ux_f * s_v, uy_f * s_v, uz_f * s_v, vt_v
+    end
+    rho_c, ux_c, uy_c, uz_c, _, _, _, p_c, _ = _bv_prim(u0, u1, i, j, k, t_frac, has_snap, Eq)
+    n_v = (rho_c * s_rho) / max(1.0e-30, sum_mass)
+    pi_v = _mhd_pi_value(p_c, Eq, te_ti) * s_P
+    n_tot = max(1.0e-30, n_spec * n_v)
+    vt_v = sqrt(max(1.0e-12, pi_v / (n_tot * max(1.0e-30, sp_mass))))
+    return n_v, ux_c * s_v, uy_c * s_v, uz_c * s_v, vt_v
+end
+
+function _fill_boltzx_species_seed_arrays!(
+        state::MhdBoltzXAdapterState,
+        fluid::FluidSolver{Eq},
+        vlasov::BoltzXSimulation{ND},
+        snapshot::MhdTimeSnapshot,
+        bridge::UnitBridge,
+        cfg::CouplingConfig,
+        lev::Int,
+        t_frac::Float64,
+        s_idx::Int,
+        sp_mass::Float64,
+        n_spec::Int,
+        sum_mass::Float64,
+    ) where {Eq <: Union{AbstractSingleFluidMhd, MultiIonEq}, ND}
+    L = lev + 1
+    fgrid = fluid.grid
+    vgrid = vlasov.grid
+    nlev = n_levels(fgrid)
+    _ensure_boltzx_buffers!(state, vgrid, vlasov.fields.n_nodes)
+    has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
+    src_u1 = fluid.state_new[L]
+    src_u0 = has_snap ? snapshot.state_t0[L] : src_u1
+    P = vgrid.P
+    xi = vlasov.basis_f64.ξ
+    s_rho = bridge.s_rho
+    s_v = bridge.s_v
+    s_P = bridge.s_P
+    te_ti = cfg.Te_Ti_ratio
+    is_f2d = (ND <= 2)
+
+    AMReX.each_fab(state.seed_n[L]) do mfi, vbx, n_arr
+        ux_arr = AMReX.array4(state.seed_ux[L], mfi)
+        uy_arr = AMReX.array4(state.seed_uy[L], mfi)
+        uz_arr = AMReX.array4(state.seed_uz[L], mfi)
+        vt_arr = AMReX.array4(state.seed_vth[L], mfi)
+        u1_arr = AMReX.array4(src_u1, mfi)
+        u0_arr = AMReX.array4(src_u0, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        ix_lo, ix_hi = first(axes(u1_arr, 1)), last(axes(u1_arr, 1))
+        iy_lo, iy_hi = first(axes(u1_arr, 2)), last(axes(u1_arr, 2))
+        iz_lo, iz_hi = first(axes(u1_arr, 3)), last(axes(u1_arr, 3))
+
+        @inbounds for k in rz, j in ry, i in rx
+            kc = is_f2d ? 0 : k
+            n_v, vx_v, vy_v, vz_v, vt_v = _bv_species_prim(
+                u0_arr, u1_arr, i, j, kc, t_frac, has_snap,
+                s_idx, sp_mass, n_spec, sum_mass, te_ti, s_rho, s_v, s_P, Eq,
+            )
+
+            sx_n = 0.0; sx_ux = 0.0; sx_uy = 0.0; sx_uz = 0.0; sx_vt = 0.0
+            sy_n = 0.0; sy_ux = 0.0; sy_uy = 0.0; sy_uz = 0.0; sy_vt = 0.0
+            sz_n = 0.0; sz_ux = 0.0; sz_uy = 0.0; sz_uz = 0.0; sz_vt = 0.0
+            if ix_hi > ix_lo
+                nm, uxm, uym, uzm, vtm = _bv_species_prim(
+                    u0_arr, u1_arr, max(i - 1, ix_lo), j, kc, t_frac, has_snap,
+                    s_idx, sp_mass, n_spec, sum_mass, te_ti, s_rho, s_v, s_P, Eq,
+                )
+                np, uxp, uyp, uzp, vtp = _bv_species_prim(
+                    u0_arr, u1_arr, min(i + 1, ix_hi), j, kc, t_frac, has_snap,
+                    s_idx, sp_mass, n_spec, sum_mass, te_ti, s_rho, s_v, s_P, Eq,
+                )
+                sx_n = _tvd_grad_x(n_v, nm, np)
+                sx_ux = _tvd_grad_x(vx_v, uxm, uxp)
+                sx_uy = _tvd_grad_x(vy_v, uym, uyp)
+                sx_uz = _tvd_grad_x(vz_v, uzm, uzp)
+                sx_vt = _tvd_grad_x(vt_v, vtm, vtp)
+            end
+            if ND >= 2 && iy_hi > iy_lo
+                nm, uxm, uym, uzm, vtm = _bv_species_prim(
+                    u0_arr, u1_arr, i, max(j - 1, iy_lo), kc, t_frac, has_snap,
+                    s_idx, sp_mass, n_spec, sum_mass, te_ti, s_rho, s_v, s_P, Eq,
+                )
+                np, uxp, uyp, uzp, vtp = _bv_species_prim(
+                    u0_arr, u1_arr, i, min(j + 1, iy_hi), kc, t_frac, has_snap,
+                    s_idx, sp_mass, n_spec, sum_mass, te_ti, s_rho, s_v, s_P, Eq,
+                )
+                sy_n = _tvd_grad_x(n_v, nm, np)
+                sy_ux = _tvd_grad_x(vx_v, uxm, uxp)
+                sy_uy = _tvd_grad_x(vy_v, uym, uyp)
+                sy_uz = _tvd_grad_x(vz_v, uzm, uzp)
+                sy_vt = _tvd_grad_x(vt_v, vtm, vtp)
+            end
+            if ND == 3 && iz_hi > iz_lo
+                nm, uxm, uym, uzm, vtm = _bv_species_prim(
+                    u0_arr, u1_arr, i, j, max(kc - 1, iz_lo), t_frac, has_snap,
+                    s_idx, sp_mass, n_spec, sum_mass, te_ti, s_rho, s_v, s_P, Eq,
+                )
+                np, uxp, uyp, uzp, vtp = _bv_species_prim(
+                    u0_arr, u1_arr, i, j, min(kc + 1, iz_hi), t_frac, has_snap,
+                    s_idx, sp_mass, n_spec, sum_mass, te_ti, s_rho, s_v, s_P, Eq,
+                )
+                sz_n = _tvd_grad_x(n_v, nm, np)
+                sz_ux = _tvd_grad_x(vx_v, uxm, uxp)
+                sz_uy = _tvd_grad_x(vy_v, uym, uyp)
+                sz_uz = _tvd_grad_x(vz_v, uzm, uzp)
+                sz_vt = _tvd_grad_x(vt_v, vtm, vtp)
+            end
+            if ND == 1
+                _fill_cell_nodes_1d!(n_arr, i, j, k, P, xi, n_v, sx_n)
+                _fill_cell_nodes_1d!(ux_arr, i, j, k, P, xi, vx_v, sx_ux)
+                _fill_cell_nodes_1d!(uy_arr, i, j, k, P, xi, vy_v, sx_uy)
+                _fill_cell_nodes_1d!(uz_arr, i, j, k, P, xi, vz_v, sx_uz)
+                _fill_cell_nodes_1d!(vt_arr, i, j, k, P, xi, vt_v, sx_vt)
+            elseif ND == 2
+                _fill_cell_nodes_2d!(n_arr, i, j, k, P, xi, n_v, sx_n, sy_n)
+                _fill_cell_nodes_2d!(ux_arr, i, j, k, P, xi, vx_v, sx_ux, sy_ux)
+                _fill_cell_nodes_2d!(uy_arr, i, j, k, P, xi, vy_v, sx_uy, sy_uy)
+                _fill_cell_nodes_2d!(uz_arr, i, j, k, P, xi, vz_v, sx_uz, sy_uz)
+                _fill_cell_nodes_2d!(vt_arr, i, j, k, P, xi, vt_v, sx_vt, sy_vt)
+            else
+                _fill_cell_nodes_3d!(n_arr, i, j, k, P, xi, n_v, sx_n, sy_n, sz_n)
+                _fill_cell_nodes_3d!(ux_arr, i, j, k, P, xi, vx_v, sx_ux, sy_ux, sz_ux)
+                _fill_cell_nodes_3d!(uy_arr, i, j, k, P, xi, vy_v, sx_uy, sy_uy, sz_uy)
+                _fill_cell_nodes_3d!(uz_arr, i, j, k, P, xi, vz_v, sx_uz, sy_uz, sz_uz)
+                _fill_cell_nodes_3d!(vt_arr, i, j, k, P, xi, vt_v, sx_vt, sy_vt, sz_vt)
+            end
+        end
+    end
+    return nothing
+end
+
 function sync_fluid_to_kinetic_state!(
         sim::CoupledSimulation{<:FluidSolver, <:BoltzXSimulation},
         t_frac::Real = 1.0;
@@ -728,10 +876,15 @@ function sync_fluid_to_kinetic_state!(
     fill_ghost_cells!(fluid, fluid.time)
     for lev in 0:(nlev - 1)
         L = lev + 1
-        _fill_boltzx_seed_arrays!(state, fluid, vlasov, sim.snapshot, sim.unit_bridge, sim.config, lev, tf)
         cs = fluid.grid.cell_status[L]
         if ms !== nothing
-            for s in 1:length(ms.species)
+            nspec = length(ms.species)
+            sum_mass = sum(sp -> sp.mass, ms.species)
+            for s in 1:nspec
+                _fill_boltzx_species_seed_arrays!(
+                    state, fluid, vlasov, sim.snapshot, sim.unit_bridge, sim.config, lev, tf,
+                    s, ms.species[s].mass, nspec, sum_mass,
+                )
                 set_cells_maxwellian!(
                     ms.phases[s][L], vlasov.basis_x, vlasov.basis_v, vlasov.grid,
                     state.seed_n[L], state.seed_ux[L], state.seed_uy[L], state.seed_uz[L], state.seed_vth[L],
@@ -740,6 +893,7 @@ function sync_fluid_to_kinetic_state!(
             end
             compute_multispecies_moments!(vlasov.fields, ms, vlasov.basis_v, vlasov.grid, lev; n_floor = vlasov.n_floor)
         else
+            _fill_boltzx_seed_arrays!(state, fluid, vlasov, sim.snapshot, sim.unit_bridge, sim.config, lev, tf)
             set_cells_maxwellian!(
                 vlasov.phase[L], vlasov.basis_x, vlasov.basis_v, vlasov.grid,
                 state.seed_n[L], state.seed_ux[L], state.seed_uy[L], state.seed_uz[L], state.seed_vth[L],
@@ -890,7 +1044,7 @@ function sync_kinetic_to_fluid!(
         Te_v = vlasov.Te
         ge_v = vlasov.gamma_e
 
-        for lev in 0:(nlev - 1)
+        for lev in active_coupling_levels(fgrid, sim.config)
             L = lev + 1
             compute_pressure_moments!(
                 state.mom_rho[L], state.mom_mx[L], state.mom_my[L], state.mom_mz[L],
@@ -1059,7 +1213,10 @@ function regrid_secondary!(
     end
 
     reallocate_fields!(vlasov)
-    mark_coupling_region!(fluid.grid.cell_status, fluid.grid, sim.region)
+    mark_coupling_region!(
+        fluid.grid.cell_status, fluid.grid, sim.region;
+        levels = active_coupling_levels(fluid.grid, sim.config),
+    )
 
     if preserve && !isempty(old_c0_fields)
         nlev = n_levels(vgrid)

@@ -166,7 +166,10 @@ function _ensure_fullpic_boundary_E!(state::MhdFullPicAdapterState, pgrid::PICGr
     return state
 end
 
-function _mark_pic_node_region!(pgrid::PICGrid, region::CouplingRegion)
+function _mark_pic_node_region!(
+        pgrid::PICGrid, region::CouplingRegion;
+        levels::AbstractVector{Int} = 0:(n_levels(pgrid) - 1),
+    )
     shapes = region.shapes
     buf_w = region.buffer_width
     in_active = (x, y, z) -> begin
@@ -187,6 +190,22 @@ function _mark_pic_node_region!(pgrid::PICGrid, region::CouplingRegion)
         return false
     end
     mark_node_region_bits!(pgrid, in_active, in_buffer)
+    for lev in 0:(n_levels(pgrid) - 1)
+        lev in levels && continue
+        ns = pgrid.node_status[lev + 1]
+        AMReX.each_fab(ns) do _, vbx, arr
+            rx, ry, rz = AMReX.bounds(vbx)
+            @inbounds for k in rz, j in ry, i in rx
+                st = arr[i, j, k, 1]
+                st = Bit.remove_kinetic_active(st)
+                st = Bit.remove_kinetic_buffer(st)
+                st = Bit.remove_pic_active(st)
+                st = Bit.remove_pic_buffer(st)
+                arr[i, j, k, 1] = st
+            end
+        end
+        AMReX.fill_boundary!(ns, AMReX.geometry(pgrid, lev))
+    end
     return nothing
 end
 
@@ -234,8 +253,9 @@ function CoupledSimulation(
         AMReX.JlMultiFabAllocated[], MhdTimeSnapshot(), state,
         fluid.time, fluid.step, TimerOutput("LingXiaoCoupling"),
     )
-    mark_coupling_region!(fluid.grid.cell_status, pic.grid.cell_status, fluid.grid, reg)
-    _mark_pic_node_region!(pic.grid, reg)
+    levs = active_coupling_levels(fluid.grid, config)
+    mark_coupling_region!(fluid.grid.cell_status, pic.grid.cell_status, fluid.grid, reg; levels = levs)
+    _mark_pic_node_region!(pic.grid, reg; levels = levs)
     _ensure_sdf_weights!(sim.sdf_weights, fluid.grid, reg)
     if init_fields
         sync_fluid_to_kinetic_fields!(sim, 1.0; overwrite_all = true)
@@ -454,9 +474,12 @@ function _copy_fluid_B_fullpic_fab!(
         phys::Phys, ::Type{Eq},
         s_B::Float64, t_frac::Float64,
         has_snap::Bool, has_fluid_b0::Bool, has_pic_b0::Bool, overwrite_all::Bool,
+        sponge_rate::Float64 = 0.0,
     ) where {Eq <: FullPICPrimaryEq, Phys}
+    use_sponge = !overwrite_all && sponge_rate > 0.0
     @inbounds for k in rz, j in ry, i in rx
-        if overwrite_all || !Bit.is_kinetic_active(cs_arr[i, j, k, 1])
+        st = cs_arr[i, j, k, 1]
+        if overwrite_all || !Bit.is_kinetic_active(st)
             b0f = has_fluid_b0 ? eval_b0(phys, cell_center(plo, dx, i, j, k)...) : (0.0, 0.0, 0.0)
             bx1 = _mhd_val(u0_arr, u1_arr, i, j, k, iBx(Eq), t_frac, has_snap) + b0f[1]
             by1 = _mhd_val(u0_arr, u1_arr, i, j, k, iBy(Eq), t_frac, has_snap) + b0f[2]
@@ -464,9 +487,19 @@ function _copy_fluid_B_fullpic_fab!(
             b0p1 = has_pic_b0 ? b0_arr[i, j, k, 1] : 0.0
             b0p2 = has_pic_b0 ? b0_arr[i, j, k, 2] : 0.0
             b0p3 = has_pic_b0 ? b0_arr[i, j, k, 3] : 0.0
-            dst_B[i, j, k, 1] = bx1 * s_B - b0p1
-            dst_B[i, j, k, 2] = by1 * s_B - b0p2
-            dst_B[i, j, k, 3] = bz1 * s_B - b0p3
+            tb1 = bx1 * s_B - b0p1
+            tb2 = by1 * s_B - b0p2
+            tb3 = bz1 * s_B - b0p3
+            if use_sponge && Bit.is_kinetic_buffer(st)
+                om = 1.0 - sponge_rate
+                dst_B[i, j, k, 1] = om * dst_B[i, j, k, 1] + sponge_rate * tb1
+                dst_B[i, j, k, 2] = om * dst_B[i, j, k, 2] + sponge_rate * tb2
+                dst_B[i, j, k, 3] = om * dst_B[i, j, k, 3] + sponge_rate * tb3
+            else
+                dst_B[i, j, k, 1] = tb1
+                dst_B[i, j, k, 2] = tb2
+                dst_B[i, j, k, 3] = tb3
+            end
         end
     end
     return nothing
@@ -523,6 +556,8 @@ function _copy_fluid_E_to_node_mf!(
     has_fb0 = has_b0(phys)
     is_f2d = pgrid.is_fake_2d
     k_lo = is_f2d ? 0 : -1
+    sponge_rate = Float64(cfg.sponge_rate)
+    use_sponge = !overwrite_all && sponge_rate > 0.0
 
     AMReX.each_fab(dst_E_mf) do mfi, vbx, dst_E
         rx, ry, rz = AMReX.bounds(vbx)
@@ -534,7 +569,8 @@ function _copy_fluid_E_to_node_mf!(
         uz_lo, uz_hi = first(axes(u1_arr, 3)), last(axes(u1_arr, 3))
 
         @inbounds for k in rz, j in ry, i in rx
-            if !overwrite_all && Bit.is_kinetic_active(ns_arr[i, j, k, 1])
+            nst = ns_arr[i, j, k, 1]
+            if !overwrite_all && Bit.is_kinetic_active(nst)
                 continue
             end
             ex_s = 0.0; ey_s = 0.0; ez_s = 0.0
@@ -551,9 +587,19 @@ function _copy_fluid_E_to_node_mf!(
                 cnt += 1.0
             end
             inv_c = inv(cnt)
-            dst_E[i, j, k, 1] = ex_s * inv_c
-            dst_E[i, j, k, 2] = ey_s * inv_c
-            dst_E[i, j, k, 3] = ez_s * inv_c
+            te1 = ex_s * inv_c
+            te2 = ey_s * inv_c
+            te3 = ez_s * inv_c
+            if use_sponge && Bit.is_kinetic_buffer(nst)
+                om = 1.0 - sponge_rate
+                dst_E[i, j, k, 1] = om * dst_E[i, j, k, 1] + sponge_rate * te1
+                dst_E[i, j, k, 2] = om * dst_E[i, j, k, 2] + sponge_rate * te2
+                dst_E[i, j, k, 3] = om * dst_E[i, j, k, 3] + sponge_rate * te3
+            else
+                dst_E[i, j, k, 1] = te1
+                dst_E[i, j, k, 2] = te2
+                dst_E[i, j, k, 3] = te3
+            end
         end
     end
     AMReX.fill_boundary!(dst_E_mf, AMReX.geometry(pgrid, lev))
@@ -602,7 +648,7 @@ function _sync_fluid_to_fullpic_fields_core!(
                 _copy_fluid_B_fullpic_fab!(
                     dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
                     rx, ry, rz, plo, dx, phys, Eq,
-                    s_B, t_frac, has_snap, has_fluid_b0, has_pic_b0, overwrite_all,
+                    s_B, t_frac, has_snap, has_fluid_b0, has_pic_b0, overwrite_all, cfg.sponge_rate,
                 )
             end
 
@@ -932,7 +978,7 @@ function _pin_fullpic_stage_B!(
         _copy_fluid_B_fullpic_fab!(
             dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
             rx, ry, rz, plo, dx, phys, Eq,
-            s_B, t_frac, has_snap, has_fb0, has_pic_b0, false,
+            s_B, t_frac, has_snap, has_fb0, has_pic_b0, false, cfg.sponge_rate,
         )
     end
     AMReX.fill_boundary!(mf, AMReX.geometry(pgrid, lev))
@@ -1211,11 +1257,13 @@ end
 end
 
 function _inject_fullpic_multifluid_level!(
-        dst_u, cs, cB, nE, w_mf, pic::FullPICSimulation,
+        dst_u, cs, cB, b0_mf, nE, w_mf, pic::FullPICSimulation,
         state::MhdFullPicAdapterState, lev::Int,
+        plo::NTuple{3, Float64}, dx::NTuple{3, Float64}, phys::Phys,
         ::Type{Eq}, k_hi::Int, avg_w::Float64,
-        alpha::Float64, bridge::UnitBridge, has_blend::Bool,
-    ) where {Eq <: MultiFluidEMEq}
+        alpha::Float64, bridge::UnitBridge,
+        has_fluid_b0::Bool, has_pic_b0::Bool, has_blend::Bool,
+    ) where {Eq <: MultiFluidEMEq, Phys}
     nf = _multifluid_nf(Eq)
     nspec = length(pic.species)
     s2f = state.species_to_fluid
@@ -1230,6 +1278,7 @@ function _inject_fullpic_multifluid_level!(
         rx, ry, rz = AMReX.bounds(vbx)
         cs_arr = AMReX.iarray4(cs, mfi)
         pic_b = AMReX.array4(cB, mfi)
+        b0_arr = AMReX.array4(b0_mf, mfi)
         pic_e = AMReX.array4(nE, mfi)
         w_arr = AMReX.array4(w_mf, mfi)
 
@@ -1241,10 +1290,14 @@ function _inject_fullpic_multifluid_level!(
             eff_alpha > 0.0 || continue
             om = 1.0 - eff_alpha
 
-            bx_p = pic_b[i, j, k, 1]
-            by_p = pic_b[i, j, k, 2]
-            bz_p = pic_b[i, j, k, 3]
+            b0p1 = has_pic_b0 ? b0_arr[i, j, k, 1] : 0.0
+            b0p2 = has_pic_b0 ? b0_arr[i, j, k, 2] : 0.0
+            b0p3 = has_pic_b0 ? b0_arr[i, j, k, 3] : 0.0
+            bx_p = pic_b[i, j, k, 1] + b0p1
+            by_p = pic_b[i, j, k, 2] + b0p2
+            bz_p = pic_b[i, j, k, 3] + b0p3
             b2 = bx_p * bx_p + by_p * by_p + bz_p * bz_p
+            b0f = has_fluid_b0 ? eval_b0(phys, cell_center(plo, dx, i, j, k)...) : (0.0, 0.0, 0.0)
 
             ex_s = 0.0; ey_s = 0.0; ez_s = 0.0
             for dk in 0:k_hi, dj in 0:1, di in 0:1
@@ -1253,9 +1306,9 @@ function _inject_fullpic_multifluid_level!(
                 ez_s += pic_e[i + di, j + dj, k + dk, 3]
             end
 
-            u_arr[i, j, k, iBx(Eq)] = om * u_arr[i, j, k, iBx(Eq)] + eff_alpha * (bx_p * inv_B)
-            u_arr[i, j, k, iBy(Eq)] = om * u_arr[i, j, k, iBy(Eq)] + eff_alpha * (by_p * inv_B)
-            u_arr[i, j, k, iBz(Eq)] = om * u_arr[i, j, k, iBz(Eq)] + eff_alpha * (bz_p * inv_B)
+            u_arr[i, j, k, iBx(Eq)] = om * u_arr[i, j, k, iBx(Eq)] + eff_alpha * (bx_p * inv_B - b0f[1])
+            u_arr[i, j, k, iBy(Eq)] = om * u_arr[i, j, k, iBy(Eq)] + eff_alpha * (by_p * inv_B - b0f[2])
+            u_arr[i, j, k, iBz(Eq)] = om * u_arr[i, j, k, iBz(Eq)] + eff_alpha * (bz_p * inv_B - b0f[3])
             u_arr[i, j, k, iEx(Eq)] = om * u_arr[i, j, k, iEx(Eq)] + eff_alpha * ((ex_s * avg_w) * inv_E)
             u_arr[i, j, k, iEy(Eq)] = om * u_arr[i, j, k, iEy(Eq)] + eff_alpha * ((ey_s * avg_w) * inv_E)
             u_arr[i, j, k, iEz(Eq)] = om * u_arr[i, j, k, iEz(Eq)] + eff_alpha * ((ez_s * avg_w) * inv_E)
@@ -1324,23 +1377,23 @@ function sync_kinetic_to_fluid!(
         alpha_f = Float64(alpha)
         has_blend = sim.config.blend_width > 0.0 && length(sim.sdf_weights) == nlev
 
-        for lev in 0:(nlev - 1)
+        for lev in active_coupling_levels(fgrid, sim.config)
             dst_u = fluid.state_new[lev + 1]
             cs = pgrid.cell_status[lev + 1]
             cB = pic.center_B[lev + 1]
             w_mf = has_blend ? sim.sdf_weights[lev + 1] : cB
+            has_pic_b0 = pic.b0 !== nothing
+            b0_mf = has_pic_b0 ? pic.b0.center_B0[lev + 1] : cB
+            plo = AMReX.prob_lo(fgrid, lev)
+            dx = AMReX.cell_size(fgrid, lev)
 
             if Eq <: MultiFluidEMEq
                 _inject_fullpic_multifluid_level!(
-                    dst_u, cs, cB, pic.node_E[lev + 1], w_mf, pic,
-                    sim.adapter_state, lev, Eq, k_hi, avg_w,
-                    alpha_f, sim.unit_bridge, has_blend,
+                    dst_u, cs, cB, b0_mf, pic.node_E[lev + 1], w_mf, pic,
+                    sim.adapter_state, lev, plo, dx, fluid.phys, Eq, k_hi, avg_w,
+                    alpha_f, sim.unit_bridge, has_b0(fluid.phys), has_pic_b0, has_blend,
                 )
             else
-                has_pic_b0 = pic.b0 !== nothing
-                b0_mf = has_pic_b0 ? pic.b0.center_B0[lev + 1] : cB
-                plo = AMReX.prob_lo(fgrid, lev)
-                dx = AMReX.cell_size(fgrid, lev)
                 _inject_fullpic_mhd_level!(
                     dst_u, cs, cB, b0_mf, w_mf, pic, lev,
                     plo, dx, fluid.phys, Eq, k_hi, avg_w,
@@ -1395,12 +1448,11 @@ function _restore_active_node_mfs!(
             )
         elseif old_nlev >= 1
             rr = Int32.(AMReX.ref_ratio_tuple(pgrid.amr, lev - 1))
-            AMReX.fill_patch_two_levels!(
-                dst_mfs[lev + 1], 0.0,
-                dst_mfs[lev], dst_mfs[lev + 1],
-                0, 0, ncomp,
-                AMReX.geometry(pgrid, lev - 1), new_geom, rr, AMReX.NodeBilinear,
+            AMReX.interp_from_coarse_to_fine!(
+                dst_mfs[lev], dst_mfs[lev + 1], 0, ncomp,
+                rr, AMReX.geometry(pgrid, lev - 1), new_geom, AMReX.NodeBilinear,
             )
+            AMReX.fill_boundary!(dst_mfs[lev + 1], new_geom)
         end
     end
     return nothing
@@ -1423,8 +1475,9 @@ function regrid_secondary!(
     reallocate_fields!(pic)
     empty!(sim.adapter_state.boundary_E_theta)
 
-    mark_coupling_region!(fluid.grid.cell_status, pic.grid.cell_status, fluid.grid, sim.region)
-    _mark_pic_node_region!(pic.grid, sim.region)
+    levs = active_coupling_levels(fluid.grid, cfg)
+    mark_coupling_region!(fluid.grid.cell_status, pic.grid.cell_status, fluid.grid, sim.region; levels = levs)
+    _mark_pic_node_region!(pic.grid, sim.region; levels = levs)
 
     if preserve && !isempty(old_cB)
         _restore_active_cell_mfs!(pic.center_B, old_cB, old_geoms, pic.grid, 3)

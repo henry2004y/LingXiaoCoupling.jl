@@ -7,11 +7,12 @@ using LingXiaoCoupling
 using LingXiaoFluid: AmrConfig, BCConfig, BC_PERIODIC, FLUX_RUSANOV, FiveMomentEq,
     FiveMomentPhysics, FluidGrid, FluidSolver, GridConfig, LIMITER_MINMOD, MhdAnisoPEq,
     MhdEq, MhdHypEq, MhdPeEq, MhdPhysics, MultiIon2Eq, MultiIonPhysics, SolverConfig,
-    TenMomentEq, TenMomentPhysics, iBx, iBy, iBz, iP, iPe, iPpar, iRho, init_state!, n_levels
+    TenMomentEq, TenMomentPhysics, iBx, iBy, iBz, iP, iPe, iPpar, iRho, init_state!, n_levels,
+    register_refine_shape!
 using LingXiaoHermite: HermiteSimulation, HermiteSpecies, extract_hermite_moments!,
     init_maxwellian!
 using LingXiaoPIC: ExplicitPICSimulation, ExplicitSolverConfig, HybridSimulation,
-    HybridSolverConfig, ImplicitPICSimulation, ImplicitSolverConfig, PICGrid,
+    HybridSolverConfig, ImplicitPICSimulation, ImplicitSolverConfig, LingXiaoPIC, PICGrid,
     SpeciesConfig, init_particles_maxwellian!, GridConfig as PICGridConfig
 using LingXiaoTest: run_hygiene_checks, verify_api_coverage
 using Random: Random
@@ -917,6 +918,180 @@ end
                 regrid_coupled!(csim_hamr, simulation_time(csim_hamr))
                 @test csim_hamr.secondary.grid.coupling_level == 1
                 @test step!(csim_hamr, 0.0001) == 0.0001
+
+                # 5. Hermite time sync parity when s_t != 1.0 (dt_H should NOT double-multiply s_t)
+                @test csim_h1.unit_bridge.s_t != 1.0
+                @test isapprox(
+                    csim_h1.secondary.t,
+                    simulation_time(csim_h1.primary) * csim_h1.unit_bridge.s_t;
+                    rtol = 1.0e-12,
+                )
+            end
+
+            @testset "M1C Regression Tests (CouplingConfig, MultiSpecies, B0, Regrid)" begin
+                bc_per = BCConfig(
+                    xlo = BC_PERIODIC, xhi = BC_PERIODIC,
+                    ylo = BC_PERIODIC, yhi = BC_PERIODIC,
+                    zlo = BC_PERIODIC, zhi = BC_PERIODIC,
+                )
+                scfg_m = SolverConfig(n_order = 2, flux = FLUX_RUSANOV, limiter = LIMITER_MINMOD, cfl = 0.4)
+                shape_c = (BoxShape((0.25, 0.25, -1.0), (0.75, 0.75, 2.0)),)
+
+                # 1. BoltzX multi-species mass-scaled seeding (Proton m=1 vs Alpha m=4 => vth ratio = 0.5)
+                fg_ms = FluidGrid(
+                    GridConfig(
+                        n_cells = (8, 1, 1), prob_lo = (0.0, 0.0, 0.0), prob_hi = (1.0, 1.0, 1.0),
+                        is_periodic = (true, true, true), max_level = 0, max_grid_size = 4,
+                        blocking_factor = 4, n_ghost = 2,
+                    ),
+                )
+                fl_ms = FluidSolver(fg_ms, MhdPhysics(MhdEq; gamma = 5.0 / 3.0); solver_cfg = scfg_m, bc_cfg = bc_per)
+                init_state!(fl_ms, (x, y, z) -> SVector(2.5, 0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0); is_primitive = true)
+                vgrid_ms = LingXiaoBoltzX.DGGrid{1}(
+                    fg_ms.amr,
+                    (4, 4, 4),
+                    ((-6.0, 6.0), (-6.0, 6.0), (-6.0, 6.0));
+                    P = 2, Pv = 3, max_grid_size = (4, 1, 1), Bx0 = 1.0,
+                )
+                sp_list = [LingXiaoBoltzX.Proton(), LingXiaoBoltzX.Alpha()]
+                bx_ms = LingXiaoBoltzX.Simulation(;
+                    dim = 1, Nv = (4, 4, 4), v_bounds = ((-6.0, 6.0), (-6.0, 6.0), (-6.0, 6.0)),
+                    P = 2, Pv = 3, Bx0 = 1.0, species = sp_list, grid_override = vgrid_ms,
+                )
+                cs_ms = CoupledSimulation(
+                    fl_ms, bx_ms;
+                    pic_shapes = (BoxShape((0.25, -1.0, -1.0), (0.75, 2.0, 2.0)),),
+                    buffer_width = 0.125,
+                )
+                LingXiaoCoupling.sync_fluid_to_kinetic_state!(cs_ms, 1.0; mode = :init)
+                bx_ext = Base.get_extension(LingXiaoCoupling, :LingXiaoCouplingBoltzXExt)
+                vth_samples = Float64[]
+                for s in 1:2
+                    bx_ext._fill_boltzx_species_seed_arrays!(
+                        cs_ms.adapter_state, fl_ms, bx_ms, cs_ms.snapshot, cs_ms.unit_bridge, cs_ms.config,
+                        0, 1.0, s, sp_list[s].mass, 2, 5.0,
+                    )
+                    v0 = Ref(0.0)
+                    AMReX.each_fab(cs_ms.adapter_state.seed_vth[1]) do _, vbx, arr
+                        rx, ry, rz = AMReX.bounds(vbx)
+                        v0[] = arr[first(rx), first(ry), first(rz), 1]
+                    end
+                    push!(vth_samples, v0[])
+                end
+                @test isapprox(vth_samples[2] / vth_samples[1], 0.5; rtol = 1.0e-12)
+
+                # 2. Full-PIC multifluid feedback with intrinsic DipoleB0
+                gcfg_b0 = GridConfig(
+                    n_cells = (8, 8, 1), prob_lo = (0.0, 0.0, 0.0), prob_hi = (1.0, 1.0, 1.0),
+                    is_periodic = (true, true, true), max_level = 0, max_grid_size = 4,
+                    blocking_factor = 4, n_ghost = 2,
+                )
+                fg_b0 = FluidGrid(gcfg_b0)
+                phys_mf_b0 = FiveMomentPhysics(FiveMomentEq{2}; gamma = 5.0 / 3.0, q_over_m = (1.0, -25.0), c_light = 10.0)
+                fl_b0 = FluidSolver(fg_b0, phys_mf_b0; solver_cfg = scfg_m, bc_cfg = bc_per)
+                init_state!(fl_b0, (x, y, z) -> SVector(1.0, 0.0, 0.0, 0.0, 0.05, 0.04, 0.0, 0.0, 0.0, 0.05, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0); is_primitive = true)
+                sp_mf_b0 = [
+                    SpeciesConfig(name = "ion", charge = 1.0 / sqrt(4.0 * pi), mass = 1.0, ppc = (2, 2, 1), density = 1.0, u_bulk = (0.0, 0.0, 0.0), u_th = (0.01, 0.01, 0.01)),
+                    SpeciesConfig(name = "electron", charge = -1.0 / sqrt(4.0 * pi), mass = 0.04, ppc = (2, 2, 1), density = 0.04, u_bulk = (0.0, 0.0, 0.0), u_th = (0.05, 0.05, 0.05)),
+                ]
+                pgrid_b0 = PICGrid(
+                    fg_b0.amr,
+                    PICGridConfig(n_cells = (8, 8, 1), prob_lo = (0.0, 0.0, 0.0), prob_hi = (1.0, 1.0, 1.0), is_periodic = (true, true, true), max_level = 0, max_grid_size = 4, n_ghost = 2),
+                )
+                ipic_b0 = ImplicitPICSimulation(
+                    pgrid_b0, sp_mf_b0;
+                    solver_cfg = ImplicitSolverConfig(tol = 1.0e-8, max_iter = 50, charge_conserving = false),
+                    units = NormalizedUnits(),
+                    intrinsic_field = LingXiaoPIC.IntrinsicBField(; dipole = LingXiaoPIC.DipoleB0((0.5, 0.5, 0.0), (0.0, 0.0, 0.01))),
+                )
+                cs_fp_b0 = CoupledSimulation(
+                    fl_b0, ipic_b0;
+                    pic_shapes = shape_c, buffer_width = 0.125,
+                    config = CouplingConfig(feedback_alpha = 0.5, n_subcycles = 1, init_region_only = true, prune_exterior_particles = false),
+                    unit_bridge = build_unit_bridge(NormalizedUnits(), NormalizedUnits(); primary_phys = phys_mf_b0, secondary_kind = :pic),
+                )
+                @test step!(cs_fp_b0, 0.005) == 0.005
+
+                # 3. sponge_rate > 0 relaxes buffer nodes smoothly & coupling_levels = :finest skips level 0
+                ref_l1 = AbstractGeoShape[BoxShape((0.25, 0.25, -1.0), (0.75, 0.75, 2.0))]
+                gcfg_fin = GridConfig(
+                    n_cells = (16, 16, 1), prob_lo = (0.0, 0.0, 0.0), prob_hi = (1.0, 1.0, 1.0),
+                    is_periodic = (true, true, true), max_level = 1, ref_ratio = 2,
+                    max_grid_size = 8, blocking_factor = 4, n_ghost = 2,
+                )
+                fg_fin = FluidGrid(gcfg_fin; refine_shapes = ref_l1)
+                fl_fin = FluidSolver(
+                    fg_fin, MhdPhysics(MhdEq; gamma = 5.0 / 3.0);
+                    solver_cfg = scfg_m,
+                    amr_cfg = AmrConfig(refine_shapes = ref_l1, grad_var = 1, grad_threshold = 0.15),
+                    bc_cfg = bc_per,
+                )
+                init_state!(fl_fin, (x, y, z) -> SVector(1.0 + 0.05 * cos(2π * x), 0.1, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5); is_primitive = true)
+                sp_fin = [SpeciesConfig(name = "p", charge = 1.0, mass = 1.0, ppc = (1, 1, 1), density = 1.0, u_bulk = (0.0, 0.0, 0.0), u_th = (0.05, 0.05, 0.05))]
+                cs_fin = CoupledMhdPicSimulation(
+                    fl_fin, sp_fin;
+                    pic_shapes = ref_l1, buffer_width = 0.125,
+                    config = CouplingConfig(feedback_alpha = 0.5, coupling_levels = :finest, sponge_rate = 0.25),
+                )
+                @test active_coupling_levels(fl_fin.grid, cs_fin.config) == 1:1
+                lev0_marked = Ref(false)
+                AMReX.each_fab(fl_fin.grid.cell_status[1]) do _, vbx, arr
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    for k in rz, j in ry, i in rx
+                        if Bit.is_kinetic_active(arr[i, j, k, 1]) || Bit.is_kinetic_buffer(arr[i, j, k, 1])
+                            lev0_marked[] = true
+                        end
+                    end
+                end
+                @test !lev0_marked[]
+
+                # Verify sponge_rate = 0.25 blends buffer cell center_B instead of hard pinning
+                AMReX.each_fab(cs_fin.pic.center_B[2]) do mfi, vbx, arr
+                    cs_a = AMReX.iarray4(cs_fin.pic.grid.cell_status[2], mfi)
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    for k in rz, j in ry, i in rx
+                        if Bit.is_kinetic_buffer(cs_a[i, j, k, 1]) && !Bit.is_kinetic_active(cs_a[i, j, k, 1])
+                            arr[i, j, k, 3] = -5.0
+                        end
+                    end
+                end
+                sync_fluid_to_pic!(cs_fin; overwrite_all = false)
+                buf_vals = Float64[]
+                AMReX.each_fab(cs_fin.pic.center_B[2]) do mfi, vbx, arr
+                    cs_a = AMReX.iarray4(cs_fin.pic.grid.cell_status[2], mfi)
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    for k in rz, j in ry, i in rx
+                        if Bit.is_kinetic_buffer(cs_a[i, j, k, 1]) && !Bit.is_kinetic_active(cs_a[i, j, k, 1])
+                            push!(buf_vals, arr[i, j, k, 3])
+                        end
+                    end
+                end
+                @test !isempty(buf_vals)
+                @test any(v -> v < 0.0 && v > -5.0, buf_vals)
+
+                # 4. AMR regrid creating new finer level (old_nlev=1 -> new_nlev=2) exercises interp_from_coarse_to_fine!
+                fg_grow = FluidGrid(gcfg_fin)
+                fl_grow = FluidSolver(
+                    fg_grow, MhdPhysics(MhdEq; gamma = 5.0 / 3.0);
+                    solver_cfg = scfg_m,
+                    amr_cfg = AmrConfig(regrid_interval = 1, refine_shapes = ref_l1, grad_var = 1, grad_threshold = 10.0),
+                    bc_cfg = bc_per,
+                )
+                init_state!(fl_grow, (x, y, z) -> SVector(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5); is_primitive = true)
+                cs_grow = CoupledMhdImplicitPicSimulation(
+                    fl_grow, sp_mf_b0;
+                    pic_shapes = ref_l1, buffer_width = 0.0,
+                    config = CouplingConfig(feedback_alpha = 0.5, preserve_kinetic_on_regrid = true, prune_exterior_particles = false),
+                    pic_solver_cfg = ImplicitSolverConfig(tol = 1.0e-8, max_iter = 50, charge_conserving = false),
+                )
+                @test n_levels(cs_grow.primary.grid) == 1
+                append!(fl_grow.grid.refine_shapes, ref_l1)
+                for sh in ref_l1
+                    register_refine_shape!(fl_grow.grid.amr, sh)
+                end
+                regrid_coupled!(cs_grow, 0.0)
+                @test n_levels(cs_grow.secondary.grid) == 2
+                @test step!(cs_grow, 0.001) == 0.001
             end
         end
     finally
