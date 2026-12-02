@@ -199,6 +199,10 @@ function compute_sdf_weights!(
         g::AbstractAMReXGrid,
         region::CouplingRegion,
     )
+    if _is_gpu_grid(g)
+        _gpu_compute_sdf_weights!(weights_mfs, g, region)
+        return weights_mfs
+    end
     ndim = hasfield(typeof(g), :ndim) ? Int(getfield(g, :ndim)) : ndim_spatial(g)
     bw = region.blend_width
     shapes = region.shapes

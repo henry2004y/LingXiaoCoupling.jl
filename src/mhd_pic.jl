@@ -558,23 +558,31 @@ function _sync_fluid_to_hybrid_fields_core!(
             plo = AMReX.prob_lo(fgrid, lev)
             dx = AMReX.cell_size(fgrid, lev)
 
-            AMReX.each_fab(cB) do mfi, vbx, dst_B
-                rx, ry, rz = AMReX.bounds(vbx)
-                u1_arr = AMReX.array4(src_u1, mfi)
-                u0_arr = AMReX.array4(src_u0, mfi)
-                cs_arr = AMReX.iarray4(cs, mfi)
-                b0_arr = AMReX.array4(b0_mf, mfi)
-                _copy_fluid_B_to_pic_fab!(
-                    dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
-                    rx, ry, rz, plo, dx, phys, Eq,
-                    s_B, t_frac, has_snap, has_fluid_b0, has_pic_b0, overwrite_all, cfg.sponge_rate,
+            if fgrid.is_gpu
+                _gpu_copy_fluid_B_Pe_to_hybrid!(
+                    cB, cPe, src_u1, src_u0, cs, b0_mf, fluid, lev,
+                    s_B, s_P, te_ti, t_frac, has_snap, has_fluid_b0, has_pic_b0,
+                    use_pe_eq, overwrite_all, cfg.sponge_rate,
                 )
-                if use_pe_eq
-                    pe_arr = AMReX.array4(cPe, mfi)
-                    _copy_fluid_Pe_to_pic_fab!(
-                        pe_arr, u1_arr, u0_arr, cs_arr, rx, ry, rz,
-                        Eq, s_P, te_ti, t_frac, has_snap, overwrite_all, cfg.sponge_rate,
+            else
+                AMReX.each_fab(cB) do mfi, vbx, dst_B
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    u1_arr = AMReX.array4(src_u1, mfi)
+                    u0_arr = AMReX.array4(src_u0, mfi)
+                    cs_arr = AMReX.iarray4(cs, mfi)
+                    b0_arr = AMReX.array4(b0_mf, mfi)
+                    _copy_fluid_B_to_pic_fab!(
+                        dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
+                        rx, ry, rz, plo, dx, phys, Eq,
+                        s_B, t_frac, has_snap, has_fluid_b0, has_pic_b0, overwrite_all, cfg.sponge_rate,
                     )
+                    if use_pe_eq
+                        pe_arr = AMReX.array4(cPe, mfi)
+                        _copy_fluid_Pe_to_pic_fab!(
+                            pe_arr, u1_arr, u0_arr, cs_arr, rx, ry, rz,
+                            Eq, s_P, te_ti, t_frac, has_snap, overwrite_all, cfg.sponge_rate,
+                        )
+                    end
                 end
             end
 
@@ -669,6 +677,10 @@ function _fill_seed_arrays_from_fluid!(
     pgrid = pic.grid
     nlev = n_levels(pgrid)
     _ensure_seed_buffers!(state, pgrid, nlev)
+    if _is_gpu_grid(fluid.grid)
+        _gpu_fill_hybrid_seed_arrays!(state, fluid, pic, snapshot, bridge, cfg, t_frac)
+        return state
+    end
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
     s_rho = bridge.s_rho
     s_v = bridge.s_v
@@ -814,17 +826,25 @@ function _pin_hybrid_stage_B!(
     has_fb0 = has_b0(phys)
     s_B = bridge.s_B
 
-    AMReX.each_fab(mf) do mfi, vbx, dst_B
-        rx, ry, rz = AMReX.bounds(vbx)
-        u1_arr = AMReX.array4(src_u1, mfi)
-        u0_arr = AMReX.array4(src_u0, mfi)
-        cs_arr = AMReX.iarray4(cs, mfi)
-        b0_arr = AMReX.array4(b0_mf, mfi)
-        _copy_fluid_B_to_pic_fab!(
-            dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
-            rx, ry, rz, plo, dx, phys, Eq,
-            s_B, t_frac, has_snap, has_fb0, has_pic_b0, false, cfg.sponge_rate,
+    if fluid.grid.is_gpu
+        _gpu_copy_fluid_B_Pe_to_hybrid!(
+            mf, mf, src_u1, src_u0, cs, b0_mf, fluid, lev,
+            s_B, 0.0, 0.0, t_frac, has_snap, has_fb0, has_pic_b0,
+            false, false, cfg.sponge_rate,
         )
+    else
+        AMReX.each_fab(mf) do mfi, vbx, dst_B
+            rx, ry, rz = AMReX.bounds(vbx)
+            u1_arr = AMReX.array4(src_u1, mfi)
+            u0_arr = AMReX.array4(src_u0, mfi)
+            cs_arr = AMReX.iarray4(cs, mfi)
+            b0_arr = AMReX.array4(b0_mf, mfi)
+            _copy_fluid_B_to_pic_fab!(
+                dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
+                rx, ry, rz, plo, dx, phys, Eq,
+                s_B, t_frac, has_snap, has_fb0, has_pic_b0, false, cfg.sponge_rate,
+            )
+        end
     end
     AMReX.fill_boundary!(mf, AMReX.geometry(pgrid, lev))
     return nothing
@@ -840,6 +860,12 @@ function _pin_hybrid_exterior_moments!(
         lev::Int,
         t_frac::Float64,
     ) where {Eq}
+    if _is_gpu_grid(fluid.grid)
+        _gpu_pin_hybrid_exterior_moments!(
+            mom_mf, fluid, pgrid, snapshot, bridge, cfg, lev, t_frac,
+        )
+        return nothing
+    end
     nlev = n_levels(fluid.grid)
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
     src_u1 = fluid.state_new[lev + 1]
@@ -924,6 +950,12 @@ function _pin_hybrid_stage_E!(
         lev::Int,
         t_frac::Float64,
     ) where {Eq}
+    if _is_gpu_grid(fluid.grid)
+        _gpu_pin_hybrid_stage_E!(
+            node_E_mf, fluid, pgrid, snapshot, bridge, cfg, lev, t_frac,
+        )
+        return nothing
+    end
     nlev = n_levels(fluid.grid)
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
     src_u1 = fluid.state_new[lev + 1]
@@ -1246,7 +1278,13 @@ function _sync_hybrid_to_fluid_core!(
             plo = AMReX.prob_lo(fgrid, lev)
             dx = AMReX.cell_size(fgrid, lev)
 
-            if nspec == 1
+            if fgrid.is_gpu
+                _gpu_inject_hybrid_to_fluid!(
+                    dst_u, cs, cB, cPe, b0_mf, w_mf, pic, fluid, lev,
+                    k_hi, avg_w, use_pe_eq, te, p0_e, inv_rho0_e, gamma_e,
+                    alpha_f, bridge, has_fluid_b0, has_pic_b0, has_blend,
+                )
+            elseif nspec == 1
                 AMReX.each_fab(dst_u) do mfi, vbx, u_arr
                     rx, ry, rz = AMReX.bounds(vbx)
                     cs_arr = AMReX.iarray4(cs, mfi)

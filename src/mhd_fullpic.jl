@@ -193,18 +193,22 @@ function _mark_pic_node_region!(
     for lev in 0:(n_levels(pgrid) - 1)
         lev in levels && continue
         ns = pgrid.node_status[lev + 1]
-        AMReX.each_fab(ns) do _, vbx, arr
-            rx, ry, rz = AMReX.bounds(vbx)
-            @inbounds for k in rz, j in ry, i in rx
-                st = arr[i, j, k, 1]
-                st = Bit.remove_kinetic_active(st)
-                st = Bit.remove_kinetic_buffer(st)
-                st = Bit.remove_pic_active(st)
-                st = Bit.remove_pic_buffer(st)
-                arr[i, j, k, 1] = st
+        if _is_gpu_grid(pgrid)
+            _gpu_clear_node_region_bits!(ns, pgrid, lev)
+        else
+            AMReX.each_fab(ns) do _, vbx, arr
+                rx, ry, rz = AMReX.bounds(vbx)
+                @inbounds for k in rz, j in ry, i in rx
+                    st = arr[i, j, k, 1]
+                    st = Bit.remove_kinetic_active(st)
+                    st = Bit.remove_kinetic_buffer(st)
+                    st = Bit.remove_pic_active(st)
+                    st = Bit.remove_pic_buffer(st)
+                    arr[i, j, k, 1] = st
+                end
             end
+            AMReX.fill_boundary!(ns, AMReX.geometry(pgrid, lev))
         end
-        AMReX.fill_boundary!(ns, AMReX.geometry(pgrid, lev))
     end
     return nothing
 end
@@ -547,6 +551,12 @@ function _copy_fluid_E_to_node_mf!(
         t_frac::Float64,
         overwrite_all::Bool,
     ) where {Eq <: FullPICPrimaryEq}
+    if _is_gpu_grid(fluid.grid)
+        _gpu_copy_fluid_E_to_node_mf!(
+            dst_E_mf, fluid, pgrid, snapshot, bridge, cfg, lev, t_frac, overwrite_all,
+        )
+        return nothing
+    end
     nlev = n_levels(fluid.grid)
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
     src_u1 = fluid.state_new[lev + 1]
@@ -641,17 +651,25 @@ function _sync_fluid_to_fullpic_fields_core!(
             plo = AMReX.prob_lo(fgrid, lev)
             dx = AMReX.cell_size(fgrid, lev)
 
-            AMReX.each_fab(cB) do mfi, vbx, dst_B
-                rx, ry, rz = AMReX.bounds(vbx)
-                u1_arr = AMReX.array4(src_u1, mfi)
-                u0_arr = AMReX.array4(src_u0, mfi)
-                cs_arr = AMReX.iarray4(cs, mfi)
-                b0_arr = AMReX.array4(b0_mf, mfi)
-                _copy_fluid_B_fullpic_fab!(
-                    dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
-                    rx, ry, rz, plo, dx, phys, Eq,
-                    s_B, t_frac, has_snap, has_fluid_b0, has_pic_b0, overwrite_all, cfg.sponge_rate,
+            if fgrid.is_gpu
+                _gpu_copy_fluid_B_to_fullpic!(
+                    cB, src_u1, src_u0, cs, b0_mf, fluid, lev,
+                    s_B, t_frac, has_snap, has_fluid_b0, has_pic_b0,
+                    overwrite_all, cfg.sponge_rate,
                 )
+            else
+                AMReX.each_fab(cB) do mfi, vbx, dst_B
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    u1_arr = AMReX.array4(src_u1, mfi)
+                    u0_arr = AMReX.array4(src_u0, mfi)
+                    cs_arr = AMReX.iarray4(cs, mfi)
+                    b0_arr = AMReX.array4(b0_mf, mfi)
+                    _copy_fluid_B_fullpic_fab!(
+                        dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
+                        rx, ry, rz, plo, dx, phys, Eq,
+                        s_B, t_frac, has_snap, has_fluid_b0, has_pic_b0, overwrite_all, cfg.sponge_rate,
+                    )
+                end
             end
 
             if lev > 0
@@ -720,6 +738,12 @@ function _fill_fullpic_species_seed!(
     pgrid = pic.grid
     nlev = n_levels(pgrid)
     _ensure_fullpic_seed_buffers!(state, pgrid, nlev)
+    if _is_gpu_grid(fluid.grid)
+        _gpu_fill_fullpic_mhd_seed!(
+            state, fluid, pic, snapshot, bridge, cfg, t_frac, species_idx,
+        )
+        return state
+    end
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
     sp = pic.species[species_idx].config
     m_frac = state.species_mass_frac[species_idx]
@@ -840,6 +864,12 @@ function _fill_fullpic_species_seed!(
     pgrid = pic.grid
     nlev = n_levels(pgrid)
     _ensure_fullpic_seed_buffers!(state, pgrid, nlev)
+    if _is_gpu_grid(fluid.grid)
+        _gpu_fill_fullpic_multifluid_seed!(
+            state, fluid, pic, snapshot, bridge, cfg, t_frac, species_idx,
+        )
+        return state
+    end
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
     f = state.species_to_fluid[species_idx]
     m_frac = state.species_mass_frac[species_idx]
@@ -971,17 +1001,24 @@ function _pin_fullpic_stage_B!(
     has_fb0 = has_b0(phys)
     s_B = bridge.s_B
 
-    AMReX.each_fab(mf) do mfi, vbx, dst_B
-        rx, ry, rz = AMReX.bounds(vbx)
-        u1_arr = AMReX.array4(src_u1, mfi)
-        u0_arr = AMReX.array4(src_u0, mfi)
-        cs_arr = AMReX.iarray4(cs, mfi)
-        b0_arr = AMReX.array4(b0_mf, mfi)
-        _copy_fluid_B_fullpic_fab!(
-            dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
-            rx, ry, rz, plo, dx, phys, Eq,
+    if fluid.grid.is_gpu
+        _gpu_copy_fluid_B_to_fullpic!(
+            mf, src_u1, src_u0, cs, b0_mf, fluid, lev,
             s_B, t_frac, has_snap, has_fb0, has_pic_b0, false, cfg.sponge_rate,
         )
+    else
+        AMReX.each_fab(mf) do mfi, vbx, dst_B
+            rx, ry, rz = AMReX.bounds(vbx)
+            u1_arr = AMReX.array4(src_u1, mfi)
+            u0_arr = AMReX.array4(src_u0, mfi)
+            cs_arr = AMReX.iarray4(cs, mfi)
+            b0_arr = AMReX.array4(b0_mf, mfi)
+            _copy_fluid_B_fullpic_fab!(
+                dst_B, u1_arr, u0_arr, cs_arr, b0_arr,
+                rx, ry, rz, plo, dx, phys, Eq,
+                s_B, t_frac, has_snap, has_fb0, has_pic_b0, false, cfg.sponge_rate,
+            )
+        end
     end
     AMReX.fill_boundary!(mf, AMReX.geometry(pgrid, lev))
     return nothing
@@ -1389,7 +1426,21 @@ function sync_kinetic_to_fluid!(
             plo = AMReX.prob_lo(fgrid, lev)
             dx = AMReX.cell_size(fgrid, lev)
 
-            if Eq <: MultiFluidEMEq
+            if fgrid.is_gpu
+                if Eq <: MultiFluidEMEq
+                    _gpu_inject_fullpic_multifluid_to_fluid!(
+                        dst_u, cs, cB, b0_mf, pic.node_E[lev + 1], w_mf, pic, fluid,
+                        sim.adapter_state, lev, k_hi, avg_w, alpha_f, sim.unit_bridge,
+                        has_b0(fluid.phys), has_pic_b0, has_blend,
+                    )
+                else
+                    _gpu_inject_fullpic_mhd_to_fluid!(
+                        dst_u, cs, cB, b0_mf, w_mf, pic, fluid, lev,
+                        k_hi, avg_w, alpha_f, sim.unit_bridge,
+                        has_b0(fluid.phys), has_pic_b0, has_blend,
+                    )
+                end
+            elseif Eq <: MultiFluidEMEq
                 _inject_fullpic_multifluid_level!(
                     dst_u, cs, cB, b0_mf, pic.node_E[lev + 1], w_mf, pic,
                     sim.adapter_state, lev, plo, dx, fluid.phys, Eq, k_hi, avg_w,

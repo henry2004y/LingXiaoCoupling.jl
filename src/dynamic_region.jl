@@ -443,7 +443,10 @@ function detect_kinetic_boxes(
     check_leaf = det_lev < (nlev - 1)
 
     local_boxes = BoxShape{Float64}[]
-    AMReX.each_fab(mf) do mfi, vbx, u_arr
+    if _is_gpu_grid(fgrid)
+        _gpu_detect_kinetic_boxes_local!(local_boxes, fluid, detector, det_lev, pad_cells)
+    else
+        AMReX.each_fab(mf) do mfi, vbx, u_arr
         rx, ry, rz = AMReX.bounds(vbx)
         cs_arr = AMReX.iarray4(cs, mfi)
         imin = typemax(Int)
@@ -480,6 +483,7 @@ function detect_kinetic_boxes(
             hz = ndim >= 3 ? min(dom_hi[3], plo[3] + (kmax + 1 + pad_cells) * dx[3]) : (dom_hi[3] + dx[3])
             push!(local_boxes, _make_box_shape((lx, ly, lz), (hx, hy, hz)))
         end
+    end
     end
 
     merged_local = _merge_and_cap_boxes(local_boxes, mdist, max_boxes)
@@ -534,15 +538,20 @@ end
 function _snapshot_kinetic_occupancy(fgrid::FluidGrid)
     nlev = n_levels(fgrid)
     old_mfs = Vector{AMReX.JliMultiFabAllocated}(undef, nlev)
+    is_gpu = _is_gpu_grid(fgrid)
     for lev in 0:(nlev - 1)
         dst = AMReX.allocate_cell_imf(fgrid, lev, 1, 0)
         src = fgrid.cell_status[lev + 1]
-        AMReX.each_fab(dst) do mfi, vbx, d_arr
-            s_arr = AMReX.iarray4(src, mfi)
-            rx, ry, rz = AMReX.bounds(vbx)
-            @inbounds for k in rz, j in ry, i in rx
-                st = s_arr[i, j, k, 1]
-                d_arr[i, j, k, 1] = (Bit.is_kinetic_active(st) || Bit.is_kinetic_buffer(st)) ? Int32(1) : Int32(0)
+        if is_gpu
+            _gpu_snapshot_kinetic_occupancy!(dst, src)
+        else
+            AMReX.each_fab(dst) do mfi, vbx, d_arr
+                s_arr = AMReX.iarray4(src, mfi)
+                rx, ry, rz = AMReX.bounds(vbx)
+                @inbounds for k in rz, j in ry, i in rx
+                    st = s_arr[i, j, k, 1]
+                    d_arr[i, j, k, 1] = (Bit.is_kinetic_active(st) || Bit.is_kinetic_buffer(st)) ? Int32(1) : Int32(0)
+                end
             end
         end
         old_mfs[lev + 1] = dst
@@ -555,6 +564,10 @@ function _tag_new_cells_bit!(
         old_occ::Vector{AMReX.JliMultiFabAllocated},
     )
     bit_mask = Int32(1) << _DYN_NEW_CELL_BIT
+    if !isempty(target_cs) && _is_gpu_mf(target_cs[1])
+        _gpu_tag_new_cells_bit!(target_cs, old_occ, bit_mask)
+        return nothing
+    end
     nlev = length(target_cs)
     for lev in 1:nlev
         AMReX.each_fab(target_cs[lev]) do mfi, vbx, st_arr
@@ -576,6 +589,10 @@ end
 
 function _clear_new_cells_bit!(target_cs::Vector{AMReX.JliMultiFabAllocated})
     clear_mask = ~(Int32(1) << _DYN_NEW_CELL_BIT)
+    if !isempty(target_cs) && _is_gpu_mf(target_cs[1])
+        _gpu_clear_new_cells_bit!(target_cs, clear_mask)
+        return nothing
+    end
     for mf in target_cs
         AMReX.each_fab(mf) do _, vbx, st_arr
             rx, ry, rz = AMReX.bounds(vbx)
@@ -593,6 +610,10 @@ function _sync_newly_activated_hybrid_fields!(
         bridge::UnitBridge,
         cfg::CouplingConfig,
     ) where {Eq}
+    if _is_gpu_grid(fluid.grid)
+        _gpu_sync_newly_activated_hybrid_fields!(fluid, pic, bridge, cfg)
+        return nothing
+    end
     _ = cfg
     nlev = n_levels(fluid.grid)
     phys = fluid.phys
@@ -608,7 +629,7 @@ function _sync_newly_activated_hybrid_fields!(
         cs = pic.grid.cell_status[lev + 1]
         cB = pic.center_B[lev + 1]
         cPe = pic.center_Pe_state[lev + 1]
-        pb0 = has_pb0 ? pic.b0.center[lev + 1] : cB
+        pb0 = has_pb0 ? pic.b0.center_B0[lev + 1] : cB
         plo = AMReX.prob_lo(fluid.grid, lev)
         dx = AMReX.cell_size(fluid.grid, lev)
         AMReX.each_fab(cB) do mfi, vbx, b_arr
@@ -857,26 +878,41 @@ function compute_box_costs(
         hasfield(typeof(sec), :species) &&
         !isempty(getfield(sec, :species)) &&
         hasfield(typeof(first(getfield(sec, :species))), :pc)
-    AMReX.each_fab(cs) do mfi, vbx, status_arr
-        gidx = Int(AMReX.grid_index(mfi))
-        tidx = Int(AMReX.local_tile_index(mfi))
-        rx, ry, rz = AMReX.bounds(vbx)
-        c = 0.0
-        @inbounds for k in rz, j in ry, i in rx
-            st = status_arr[i, j, k, 1]
-            c += wf
-            if Bit.is_kinetic_active(st)
-                c += wa
-            elseif Bit.is_kinetic_buffer(st)
-                c += wb
-            end
-        end
+    if _is_gpu_grid(fgrid)
+        _gpu_compute_box_cell_costs!(costs, cs, wf, wa, wb)
         if has_species
-            for sp in getfield(sec, :species)
-                c += wp * Float64(AMReX.tile_num_particles(sp.pc, Int32(l), Int32(gidx), Int32(tidx)))
+            AMReX.each_fab(cs) do mfi, _, _
+                gidx = Int(AMReX.grid_index(mfi))
+                tidx = Int(AMReX.local_tile_index(mfi))
+                c_p = 0.0
+                for sp in getfield(sec, :species)
+                    c_p += wp * Float64(AMReX.tile_num_particles(sp.pc, Int32(l), Int32(gidx), Int32(tidx)))
+                end
+                costs[gidx + 1] += c_p
             end
         end
-        costs[gidx + 1] += c
+    else
+        AMReX.each_fab(cs) do mfi, vbx, status_arr
+            gidx = Int(AMReX.grid_index(mfi))
+            tidx = Int(AMReX.local_tile_index(mfi))
+            rx, ry, rz = AMReX.bounds(vbx)
+            c = 0.0
+            @inbounds for k in rz, j in ry, i in rx
+                st = status_arr[i, j, k, 1]
+                c += wf
+                if Bit.is_kinetic_active(st)
+                    c += wa
+                elseif Bit.is_kinetic_buffer(st)
+                    c += wb
+                end
+            end
+            if has_species
+                for sp in getfield(sec, :species)
+                    c += wp * Float64(AMReX.tile_num_particles(sp.pc, Int32(l), Int32(gidx), Int32(tidx)))
+                end
+            end
+            costs[gidx + 1] += c
+        end
     end
 
     if Int(AMReX.parallel_nprocs()) > 1 && n_boxes > 0

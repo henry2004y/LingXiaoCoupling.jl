@@ -57,6 +57,7 @@ include("mhd_fullpic.jl")
 include("space_weather.jl")
 include("dynamic_region.jl")
 include("io.jl")
+include("gpu_hooks.jl")
 
 """
     CoupledMhdBoltzXSimulation(fluid::FluidSolver; kwargs...)

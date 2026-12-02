@@ -129,6 +129,9 @@ function extract_coupled_fac!(
         mgr::CoupledIonosphereManager{FT}, coupled,
     ) where {FT}
     fluid = primary_solver(coupled)
+    if _is_gpu_grid(fluid.grid)
+        return _gpu_extract_coupled_fac!(mgr, coupled)
+    end
     pic = secondary_solver(coupled)
     fgrid = fluid.grid
     phys = fluid.phys

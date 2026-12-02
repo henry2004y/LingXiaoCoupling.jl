@@ -4,7 +4,11 @@ using AMReX: AMReX, cell_center, n_levels
 using LingXiaoBase: AbstractGeoShape, AbstractUnitSystem, Bit, reallocate_fields!, step!
 import LingXiaoCoupling: CoupledMhdHermiteSimulation, CoupledSimulation, CouplingConfig,
     CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!,
-    _load_secondary_checkpoint!, _mhd_bulk_state, _mhd_pe_value, _mhd_pi_value, _mhd_val,
+    _gpu_auto_hermite_vth_max, _gpu_copy_species_C_overlap!,
+    _gpu_fill_hermite_em_ghosts_from_fluid!, _gpu_fill_hermite_uncovered_traces!,
+    _gpu_mask_hermite_rhs!, _gpu_sync_fluid_to_hermite_state!,
+    _gpu_sync_hermite_to_fluid_lev!, _gpu_write_hermite_exterior_em_from_fluid!,
+    _is_gpu_grid, _load_secondary_checkpoint!, _mhd_bulk_state, _mhd_pe_value, _mhd_pi_value, _mhd_val,
     _prepare_regrid_secondary_snapshot!, _save_secondary_checkpoint!, active_coupling_levels, advance_kinetic_substep!,
     build_unit_bridge, compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!,
     mark_coupling_region!, regrid_coupled!, regrid_secondary!,
@@ -159,24 +163,29 @@ function _auto_hermite_species(
     ) where {Eq <: Union{AbstractSingleFluidMhd, MultiIonEq}, FT <: AbstractFloat}
     L = coupling_level + 1
     src = fluid.state_new[L]
-    vti_max = 0.0
-    vte_max = 0.0
     mu = mass_ratio
-    mp1 = mu + 1.0
-    te_ti = cfg.Te_Ti_ratio
-    s_rho = bridge.s_rho
-    s_P = bridge.s_P
-    AMReX.each_fab(src) do _, vbx, u1a
-        rx, ry, rz = AMReX.bounds(vbx)
-        @inbounds for k in rz, j in ry, i in rx
-            rho_M, _, _, _, _, _, _, p_M, pe_M = _mhd_bulk_state(u1a, u1a, i, j, k, 1.0, false, Eq)
-            rho_H = max(1.0e-30, rho_M * s_rho)
-            n_H = rho_H / mp1
-            pi_H = max(1.0e-12, _mhd_pi_value(p_M, Eq, te_ti) * s_P)
-            pe_H = max(1.0e-12, _mhd_pe_value(p_M, pe_M, Eq, te_ti) * s_P)
-            vti_max = max(vti_max, sqrt(pi_H / (mu * n_H)))
-            vte_max = max(vte_max, sqrt(pe_H / n_H))
+    vti_max, vte_max = if fluid.grid.is_gpu
+        _gpu_auto_hermite_vth_max(fluid, coupling_level, bridge, cfg, mass_ratio)
+    else
+        vti_loc = 0.0
+        vte_loc = 0.0
+        mp1 = mu + 1.0
+        te_ti = cfg.Te_Ti_ratio
+        s_rho = bridge.s_rho
+        s_P = bridge.s_P
+        AMReX.each_fab(src) do _, vbx, u1a
+            rx, ry, rz = AMReX.bounds(vbx)
+            @inbounds for k in rz, j in ry, i in rx
+                rho_M, _, _, _, _, _, _, p_M, pe_M = _mhd_bulk_state(u1a, u1a, i, j, k, 1.0, false, Eq)
+                rho_H = max(1.0e-30, rho_M * s_rho)
+                n_H = rho_H / mp1
+                pi_H = max(1.0e-12, _mhd_pi_value(p_M, Eq, te_ti) * s_P)
+                pe_H = max(1.0e-12, _mhd_pe_value(p_M, pe_M, Eq, te_ti) * s_P)
+                vti_loc = max(vti_loc, sqrt(pi_H / (mu * n_H)))
+                vte_loc = max(vte_loc, sqrt(pe_H / n_H))
+            end
         end
+        (vti_loc, vte_loc)
     end
     g_vti = max(1.0e-4, Float64(AMReX.parallel_reduce_max_real(vti_max)))
     g_vte = max(1.0e-4, Float64(AMReX.parallel_reduce_max_real(vte_max)))
@@ -320,6 +329,9 @@ function _fill_hermite_em_ghosts_from_fluid!(
         cfg::CouplingConfig,
         t_frac::Float64,
     ) where {Eq <: Union{AbstractSingleFluidMhd, MultiIonEq}, ND}
+    fluid.grid.is_gpu && return _gpu_fill_hermite_em_ghosts_from_fluid!(
+        fields, hgrid, fluid, snap, bridge, cfg, t_frac,
+    )
     lev = hgrid.coupling_level
     L = lev + 1
     fgrid = fluid.grid
@@ -424,31 +436,37 @@ function _write_hermite_exterior_em_from_fluid!(
     nn = hgrid.P^ND
     is_f2d = (ND <= 2)
 
-    AMReX.each_fab(hermite.fields.Ex) do mfi, vbx, ex_a
-        ey_a = AMReX.array4(hermite.fields.Ey, mfi)
-        ez_a = AMReX.array4(hermite.fields.Ez, mfi)
-        bx_a = AMReX.array4(hermite.fields.Bx, mfi)
-        by_a = AMReX.array4(hermite.fields.By, mfi)
-        bz_a = AMReX.array4(hermite.fields.Bz, mfi)
-        u1_a = AMReX.array4(src_u1, mfi)
-        u0_a = AMReX.array4(src_u0, mfi)
-        cs_a = AMReX.iarray4(cs, mfi)
-        rx, ry, rz = AMReX.bounds(vbx)
+    if fluid.grid.is_gpu
+        _gpu_write_hermite_exterior_em_from_fluid!(
+            hermite, fluid, snap, bridge, cfg, t_frac, overwrite_all,
+        )
+    else
+        AMReX.each_fab(hermite.fields.Ex) do mfi, vbx, ex_a
+            ey_a = AMReX.array4(hermite.fields.Ey, mfi)
+            ez_a = AMReX.array4(hermite.fields.Ez, mfi)
+            bx_a = AMReX.array4(hermite.fields.Bx, mfi)
+            by_a = AMReX.array4(hermite.fields.By, mfi)
+            bz_a = AMReX.array4(hermite.fields.Bz, mfi)
+            u1_a = AMReX.array4(src_u1, mfi)
+            u0_a = AMReX.array4(src_u0, mfi)
+            cs_a = AMReX.iarray4(cs, mfi)
+            rx, ry, rz = AMReX.bounds(vbx)
 
-        @inbounds for k in rz, j in ry, i in rx
-            kc = is_f2d ? 0 : k
-            if !overwrite_all && Bit.is_kinetic_active(cs_a[i, j, kc, 1])
-                continue
+            @inbounds for k in rz, j in ry, i in rx
+                kc = is_f2d ? 0 : k
+                if !overwrite_all && Bit.is_kinetic_active(cs_a[i, j, kc, 1])
+                    continue
+                end
+                ex_v, ey_v, ez_v, bx_v, by_v, bz_v = _fluid_eb_cell(
+                    u0_a, u1_a, phys, i, j, kc, plo, dx, t_frac, has_snap, has_fb0, bridge, Eq,
+                )
+                _write_const_cell_nodes!(ex_a, i, j, k, nn, ex_v)
+                _write_const_cell_nodes!(ey_a, i, j, k, nn, ey_v)
+                _write_const_cell_nodes!(ez_a, i, j, k, nn, ez_v)
+                _write_const_cell_nodes!(bx_a, i, j, k, nn, bx_v)
+                _write_const_cell_nodes!(by_a, i, j, k, nn, by_v)
+                _write_const_cell_nodes!(bz_a, i, j, k, nn, bz_v)
             end
-            ex_v, ey_v, ez_v, bx_v, by_v, bz_v = _fluid_eb_cell(
-                u0_a, u1_a, phys, i, j, kc, plo, dx, t_frac, has_snap, has_fb0, bridge, Eq,
-            )
-            _write_const_cell_nodes!(ex_a, i, j, k, nn, ex_v)
-            _write_const_cell_nodes!(ey_a, i, j, k, nn, ey_v)
-            _write_const_cell_nodes!(ez_a, i, j, k, nn, ez_v)
-            _write_const_cell_nodes!(bx_a, i, j, k, nn, bx_v)
-            _write_const_cell_nodes!(by_a, i, j, k, nn, by_v)
-            _write_const_cell_nodes!(bz_a, i, j, k, nn, bz_v)
         end
     end
 
@@ -609,6 +627,12 @@ function sync_fluid_to_kinetic_state!(
 
     fill_ghost_cells!(fluid, fluid.time)
 
+    if fluid.grid.is_gpu
+        _gpu_sync_fluid_to_hermite_state!(sim, tf, mode)
+        compute_moments!(hsim.fields, hsim.species_states, hgrid)
+        return sim
+    end
+
     for st in hsim.species_states
         sp = st.species
         Mx, My, Mz = sp.M
@@ -671,6 +695,12 @@ function _fill_hermite_uncovered_traces!(
         adapter::MhdHermiteAdapterState,
     ) where {Eq <: Union{AbstractSingleFluidMhd, MultiIonEq}, ND}
     isempty(sp_state.uncovered_faces) && return nothing
+    if fluid.grid.is_gpu
+        _gpu_fill_hermite_uncovered_traces!(
+            sp_state, hgrid, fluid, snap, bridge, cfg, t_frac, wpe_wce, mu,
+        )
+        return nothing
+    end
     lev = hgrid.coupling_level
     L = lev + 1
     fgrid = fluid.grid
@@ -749,6 +779,7 @@ function _mask_hermite_rhs!(
         fluid::FluidSolver,
     ) where {ND}
     lev = hsim.grid.coupling_level
+    fluid.grid.is_gpu && return _gpu_mask_hermite_rhs!(hsim, fluid)
     L = lev + 1
     cs = fluid.grid.cell_status[L]
     nn = hsim.fields.n_nodes
@@ -948,69 +979,75 @@ function sync_kinetic_to_fluid!(
         is_f2d = (ND <= 2)
         aniso = use_aniso(Eq)
 
-        AMReX.each_fab(u_mf) do mfi, vbx, u_arr
-            cs_a = AMReX.iarray4(cs, mfi)
-            w_a = has_blend ? AMReX.array4(sdf_mf, mfi) : u_arr
-            rho_a = AMReX.array4(state.mom_rho, mfi)
-            mx_a = AMReX.array4(state.mom_mx, mfi)
-            my_a = AMReX.array4(state.mom_my, mfi)
-            mz_a = AMReX.array4(state.mom_mz, mfi)
-            pxx_a = AMReX.array4(state.mom_pxx, mfi)
-            pyy_a = AMReX.array4(state.mom_pyy, mfi)
-            pzz_a = AMReX.array4(state.mom_pzz, mfi)
-            pxy_a = AMReX.array4(state.mom_pxy, mfi)
-            pxz_a = AMReX.array4(state.mom_pxz, mfi)
-            pyz_a = AMReX.array4(state.mom_pyz, mfi)
-            pe_a = AMReX.array4(state.mom_pe, mfi)
-            bx_a = AMReX.array4(hsim.fields.Bx, mfi)
-            by_a = AMReX.array4(hsim.fields.By, mfi)
-            bz_a = AMReX.array4(hsim.fields.Bz, mfi)
+        if fgrid.is_gpu
+            _gpu_sync_hermite_to_fluid_lev!(
+                fluid, hsim, state, sim.sdf_weights, bridge, sim.region, lev, alpha_f,
+            )
+        else
+            AMReX.each_fab(u_mf) do mfi, vbx, u_arr
+                cs_a = AMReX.iarray4(cs, mfi)
+                w_a = has_blend ? AMReX.array4(sdf_mf, mfi) : u_arr
+                rho_a = AMReX.array4(state.mom_rho, mfi)
+                mx_a = AMReX.array4(state.mom_mx, mfi)
+                my_a = AMReX.array4(state.mom_my, mfi)
+                mz_a = AMReX.array4(state.mom_mz, mfi)
+                pxx_a = AMReX.array4(state.mom_pxx, mfi)
+                pyy_a = AMReX.array4(state.mom_pyy, mfi)
+                pzz_a = AMReX.array4(state.mom_pzz, mfi)
+                pxy_a = AMReX.array4(state.mom_pxy, mfi)
+                pxz_a = AMReX.array4(state.mom_pxz, mfi)
+                pyz_a = AMReX.array4(state.mom_pyz, mfi)
+                pe_a = AMReX.array4(state.mom_pe, mfi)
+                bx_a = AMReX.array4(hsim.fields.Bx, mfi)
+                by_a = AMReX.array4(hsim.fields.By, mfi)
+                bz_a = AMReX.array4(hsim.fields.Bz, mfi)
 
-            rx, ry, rz = AMReX.bounds(vbx)
-            @inbounds for k in rz, j in ry, i in rx
-                kc = is_f2d ? 0 : k
-                st_b = cs_a[i, j, kc, 1]
-                (Bit.is_true_leaf(st_b) && Bit.is_kinetic_active(st_b)) || continue
-                eff_alpha = has_blend ? alpha_f * w_a[i, j, kc, 1] : alpha_f
-                eff_alpha > 0.0 || continue
+                rx, ry, rz = AMReX.bounds(vbx)
+                @inbounds for k in rz, j in ry, i in rx
+                    kc = is_f2d ? 0 : k
+                    st_b = cs_a[i, j, kc, 1]
+                    (Bit.is_true_leaf(st_b) && Bit.is_kinetic_active(st_b)) || continue
+                    eff_alpha = has_blend ? alpha_f * w_a[i, j, kc, 1] : alpha_f
+                    eff_alpha > 0.0 || continue
 
-                rho_v = dg_gll_to_fv(rho_a, i, j, k, w_gll, Val(ND))
-                mx_v = dg_gll_to_fv(mx_a, i, j, k, w_gll, Val(ND))
-                my_v = dg_gll_to_fv(my_a, i, j, k, w_gll, Val(ND))
-                mz_v = dg_gll_to_fv(mz_a, i, j, k, w_gll, Val(ND))
-                pxx_v = dg_gll_to_fv(pxx_a, i, j, k, w_gll, Val(ND))
-                pyy_v = dg_gll_to_fv(pyy_a, i, j, k, w_gll, Val(ND))
-                pzz_v = dg_gll_to_fv(pzz_a, i, j, k, w_gll, Val(ND))
-                pe_v = dg_gll_to_fv(pe_a, i, j, k, w_gll, Val(ND))
-                p_tot = (pxx_v + pyy_v + pzz_v) / 3.0
+                    rho_v = dg_gll_to_fv(rho_a, i, j, k, w_gll, Val(ND))
+                    mx_v = dg_gll_to_fv(mx_a, i, j, k, w_gll, Val(ND))
+                    my_v = dg_gll_to_fv(my_a, i, j, k, w_gll, Val(ND))
+                    mz_v = dg_gll_to_fv(mz_a, i, j, k, w_gll, Val(ND))
+                    pxx_v = dg_gll_to_fv(pxx_a, i, j, k, w_gll, Val(ND))
+                    pyy_v = dg_gll_to_fv(pyy_a, i, j, k, w_gll, Val(ND))
+                    pzz_v = dg_gll_to_fv(pzz_a, i, j, k, w_gll, Val(ND))
+                    pe_v = dg_gll_to_fv(pe_a, i, j, k, w_gll, Val(ND))
+                    p_tot = (pxx_v + pyy_v + pzz_v) / 3.0
 
-                bx_v = dg_gll_to_fv(bx_a, i, j, k, w_gll, Val(ND))
-                by_v = dg_gll_to_fv(by_a, i, j, k, w_gll, Val(ND))
-                bz_v = dg_gll_to_fv(bz_a, i, j, k, w_gll, Val(ND))
+                    bx_v = dg_gll_to_fv(bx_a, i, j, k, w_gll, Val(ND))
+                    by_v = dg_gll_to_fv(by_a, i, j, k, w_gll, Val(ND))
+                    bz_v = dg_gll_to_fv(bz_a, i, j, k, w_gll, Val(ND))
 
-                p_par_v = p_tot
-                if aniso
-                    b2 = bx_v * bx_v + by_v * by_v + bz_v * bz_v
-                    if b2 > 1.0e-24
-                        pxy_v = dg_gll_to_fv(pxy_a, i, j, k, w_gll, Val(ND))
-                        pxz_v = dg_gll_to_fv(pxz_a, i, j, k, w_gll, Val(ND))
-                        pyz_v = dg_gll_to_fv(pyz_a, i, j, k, w_gll, Val(ND))
-                        p_par_v = (
-                            bx_v * bx_v * pxx_v + by_v * by_v * pyy_v + bz_v * bz_v * pzz_v +
-                                2.0 * (bx_v * by_v * pxy_v + bx_v * bz_v * pxz_v + by_v * bz_v * pyz_v)
-                        ) / b2
+                    p_par_v = p_tot
+                    if aniso
+                        b2 = bx_v * bx_v + by_v * by_v + bz_v * bz_v
+                        if b2 > 1.0e-24
+                            pxy_v = dg_gll_to_fv(pxy_a, i, j, k, w_gll, Val(ND))
+                            pxz_v = dg_gll_to_fv(pxz_a, i, j, k, w_gll, Val(ND))
+                            pyz_v = dg_gll_to_fv(pyz_a, i, j, k, w_gll, Val(ND))
+                            p_par_v = (
+                                bx_v * bx_v * pxx_v + by_v * by_v * pyy_v + bz_v * bz_v * pzz_v +
+                                    2.0 * (bx_v * by_v * pxy_v + bx_v * bz_v * pxz_v + by_v * bz_v * pyz_v)
+                            ) / b2
+                        end
                     end
-                end
 
-                b0f = has_fb0 ? eval_b0(phys, cell_center(plo, dx, i, j, kc)...) : (0.0, 0.0, 0.0)
-                inv_m = bridge.inv_rho * bridge.inv_v
-                _write_hermite_fluid_cell!(
-                    u_arr, i, j, kc,
-                    rho_v * bridge.inv_rho, mx_v * inv_m, my_v * inv_m, mz_v * inv_m,
-                    bx_v * bridge.inv_B - b0f[1], by_v * bridge.inv_B - b0f[2], bz_v * bridge.inv_B - b0f[3],
-                    p_tot * bridge.inv_P, p_par_v * bridge.inv_P, pe_v * bridge.inv_P,
-                    eff_alpha, Eq,
-                )
+                    b0f = has_fb0 ? eval_b0(phys, cell_center(plo, dx, i, j, kc)...) : (0.0, 0.0, 0.0)
+                    inv_m = bridge.inv_rho * bridge.inv_v
+                    _write_hermite_fluid_cell!(
+                        u_arr, i, j, kc,
+                        rho_v * bridge.inv_rho, mx_v * inv_m, my_v * inv_m, mz_v * inv_m,
+                        bx_v * bridge.inv_B - b0f[1], by_v * bridge.inv_B - b0f[2], bz_v * bridge.inv_B - b0f[3],
+                        p_tot * bridge.inv_P, p_par_v * bridge.inv_P, pe_v * bridge.inv_P,
+                        eff_alpha, Eq,
+                    )
+                end
             end
         end
 
@@ -1032,6 +1069,9 @@ function _copy_species_C_overlap!(
         old_dm::AMReX.JlDistributionMapping,
         hgrid::HermiteGrid{ND},
     ) where {ND}
+    _is_gpu_grid(hgrid) && return _gpu_copy_species_C_overlap!(
+        new_st, old_patches, old_pmap, old_ba, old_dm, hgrid,
+    )
     lev = hgrid.coupling_level
     new_ba = AMReX.box_array(hgrid, lev)
     new_dm = AMReX.dist_map(hgrid, lev)

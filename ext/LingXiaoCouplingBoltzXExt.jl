@@ -9,6 +9,9 @@ using LingXiaoBoltzX: LingXiaoBoltzX, DGGrid, DGHybridFields, Simulation as Bolt
     prolongate_vlasov_from_coarse!, set_cells_maxwellian!
 import LingXiaoCoupling: CoupledMhdBoltzXSimulation, CoupledSimulation, CouplingConfig,
     CouplingRegion, MhdTimeSnapshot, UnitBridge, _ensure_sdf_weights!,
+    _gpu_fill_boltzx_B_from_fluid_lev!, _gpu_fill_boltzx_moments_from_fluid_lev!,
+    _gpu_fill_boltzx_seed_arrays!, _gpu_fill_boltzx_species_seed_arrays!,
+    _gpu_pin_boltzx_E_from_fluid_lev!, _gpu_sync_boltzx_to_fluid_lev!,
     _load_secondary_checkpoint!, _mhd_bulk_state, _mhd_pe_value, _mhd_pi_value,
     _prepare_regrid_secondary_snapshot!, _save_secondary_checkpoint!, active_coupling_levels, advance_kinetic_substep!,
     build_unit_bridge, compute_kinetic_dt, dg_gll_to_fv, invalidate_snapshot!,
@@ -300,6 +303,12 @@ function _fill_boltzx_moments_from_fluid_lev!(
     L = lev + 1
     fgrid = fluid.grid
     vgrid = vlasov.grid
+    if fgrid.is_gpu
+        _gpu_fill_boltzx_moments_from_fluid_lev!(
+            fluid, vlasov, snapshot, bridge, cfg, lev, t_frac, overwrite_all,
+        )
+        return nothing
+    end
     nlev = n_levels(fgrid)
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
     src_u1 = fluid.state_new[L]
@@ -418,6 +427,12 @@ function _fill_boltzx_B_from_fluid_lev!(
     ) where {Eq <: Union{AbstractSingleFluidMhd, MultiIonEq}, ND}
     L = lev + 1
     fgrid = fluid.grid
+    if fgrid.is_gpu
+        _gpu_fill_boltzx_B_from_fluid_lev!(
+            fluid, vlasov, snapshot, bridge, cfg, lev, t_frac, overwrite_all,
+        )
+        return nothing
+    end
     vgrid = vlasov.grid
     phys = fluid.phys
     nlev = n_levels(fgrid)
@@ -527,6 +542,10 @@ function _pin_boltzx_E_from_fluid_lev!(
     _ = fluid
     L = lev + 1
     fgrid = fluid.grid
+    if fgrid.is_gpu
+        _gpu_pin_boltzx_E_from_fluid_lev!(fluid, vlasov, lev, overwrite_all)
+        return nothing
+    end
     vgrid = vlasov.grid
     cs = fgrid.cell_status[L]
     nn = vlasov.fields.n_nodes
@@ -614,6 +633,12 @@ function _fill_boltzx_seed_arrays!(
     vgrid = vlasov.grid
     nlev = n_levels(fgrid)
     _ensure_boltzx_buffers!(state, vgrid, vlasov.fields.n_nodes)
+    if fgrid.is_gpu
+        _gpu_fill_boltzx_seed_arrays!(
+            state, fluid, vlasov, snapshot, bridge, cfg, lev, t_frac,
+        )
+        return nothing
+    end
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
     src_u1 = fluid.state_new[L]
     src_u0 = has_snap ? snapshot.state_t0[L] : src_u1
@@ -747,6 +772,13 @@ function _fill_boltzx_species_seed_arrays!(
     vgrid = vlasov.grid
     nlev = n_levels(fgrid)
     _ensure_boltzx_buffers!(state, vgrid, vlasov.fields.n_nodes)
+    if fgrid.is_gpu
+        _gpu_fill_boltzx_species_seed_arrays!(
+            state, fluid, vlasov, snapshot, bridge, cfg, lev, t_frac,
+            s_idx, sp_mass, n_spec, sum_mass,
+        )
+        return nothing
+    end
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
     src_u1 = fluid.state_new[L]
     src_u0 = has_snap ? snapshot.state_t0[L] : src_u1
@@ -1022,9 +1054,9 @@ function _write_boltzx_fluid_cell!(
 end
 
 function sync_kinetic_to_fluid!(
-        sim::CoupledSimulation{<:FluidSolver{Eq}, BoltzXSimulation{ND, FT, P, Pv, Mx, Mv, M64, U, BCs, Obs, Coll, Src, Iono, MS}};
+        sim::CoupledSimulation{<:FluidSolver{Eq}, <:BoltzXSimulation{ND}};
         alpha::Real = sim.config.feedback_alpha,
-    ) where {Eq <: Union{AbstractSingleFluidMhd, MultiIonEq}, ND, FT, P, Pv, Mx, Mv, M64, U, BCs, Obs, Coll, Src, Iono, MS}
+    ) where {Eq <: Union{AbstractSingleFluidMhd, MultiIonEq}, ND}
     @timeit sim.timer "sync_boltzx_to_fluid!" begin
         fluid = sim.primary
         vlasov = sim.secondary
@@ -1059,78 +1091,84 @@ function sync_kinetic_to_fluid!(
             dx = AMReX.cell_size(fgrid, lev)
             w_mf = has_blend ? sim.sdf_weights[L] : state.mom_rho[L]
 
-            AMReX.each_fab(state.mom_rho[L]) do mfi, vbx, rho_arr
-                u_arr = AMReX.array4(dst_u, mfi)
-                cs_arr = AMReX.iarray4(cs, mfi)
-                mx_a = AMReX.array4(state.mom_mx[L], mfi)
-                my_a = AMReX.array4(state.mom_my[L], mfi)
-                mz_a = AMReX.array4(state.mom_mz[L], mfi)
-                pxx_a = AMReX.array4(state.mom_pxx[L], mfi)
-                pyy_a = AMReX.array4(state.mom_pyy[L], mfi)
-                pzz_a = AMReX.array4(state.mom_pzz[L], mfi)
-                pxy_a = AMReX.array4(state.mom_pxy[L], mfi)
-                pxz_a = AMReX.array4(state.mom_pxz[L], mfi)
-                pyz_a = AMReX.array4(state.mom_pyz[L], mfi)
-                bx_a = AMReX.array4(vlasov.fields.Bx[L], mfi)
-                by_a = AMReX.array4(vlasov.fields.By[L], mfi)
-                bz_a = AMReX.array4(vlasov.fields.Bz[L], mfi)
-                b0x_a = has_vb0 ? AMReX.array4(vlasov.fields.B0x[L], mfi) : bx_a
-                b0y_a = has_vb0 ? AMReX.array4(vlasov.fields.B0y[L], mfi) : by_a
-                b0z_a = has_vb0 ? AMReX.array4(vlasov.fields.B0z[L], mfi) : bz_a
-                ne_a = AMReX.array4(vlasov.fields.n[L], mfi)
-                pe_a = pe_eq ? AMReX.array4(vlasov.fields.Pe[L], mfi) : rho_arr
-                w_a = AMReX.array4(w_mf, mfi)
-                rx, ry, rz = AMReX.bounds(vbx)
+            if fgrid.is_gpu
+                _gpu_sync_boltzx_to_fluid_lev!(
+                    fluid, vlasov, state, sim.sdf_weights, bridge, sim.config, lev, alpha_f,
+                )
+            else
+                AMReX.each_fab(state.mom_rho[L]) do mfi, vbx, rho_arr
+                    u_arr = AMReX.array4(dst_u, mfi)
+                    cs_arr = AMReX.iarray4(cs, mfi)
+                    mx_a = AMReX.array4(state.mom_mx[L], mfi)
+                    my_a = AMReX.array4(state.mom_my[L], mfi)
+                    mz_a = AMReX.array4(state.mom_mz[L], mfi)
+                    pxx_a = AMReX.array4(state.mom_pxx[L], mfi)
+                    pyy_a = AMReX.array4(state.mom_pyy[L], mfi)
+                    pzz_a = AMReX.array4(state.mom_pzz[L], mfi)
+                    pxy_a = AMReX.array4(state.mom_pxy[L], mfi)
+                    pxz_a = AMReX.array4(state.mom_pxz[L], mfi)
+                    pyz_a = AMReX.array4(state.mom_pyz[L], mfi)
+                    bx_a = AMReX.array4(vlasov.fields.Bx[L], mfi)
+                    by_a = AMReX.array4(vlasov.fields.By[L], mfi)
+                    bz_a = AMReX.array4(vlasov.fields.Bz[L], mfi)
+                    b0x_a = has_vb0 ? AMReX.array4(vlasov.fields.B0x[L], mfi) : bx_a
+                    b0y_a = has_vb0 ? AMReX.array4(vlasov.fields.B0y[L], mfi) : by_a
+                    b0z_a = has_vb0 ? AMReX.array4(vlasov.fields.B0z[L], mfi) : bz_a
+                    ne_a = AMReX.array4(vlasov.fields.n[L], mfi)
+                    pe_a = pe_eq ? AMReX.array4(vlasov.fields.Pe[L], mfi) : rho_arr
+                    w_a = AMReX.array4(w_mf, mfi)
+                    rx, ry, rz = AMReX.bounds(vbx)
 
-                @inbounds for k in rz, j in ry, i in rx
-                    kc = ND <= 2 ? 0 : k
-                    st = cs_arr[i, j, kc, 1]
-                    (Bit.is_true_leaf(st) && Bit.is_kinetic_active(st)) || continue
+                    @inbounds for k in rz, j in ry, i in rx
+                        kc = ND <= 2 ? 0 : k
+                        st = cs_arr[i, j, kc, 1]
+                        (Bit.is_true_leaf(st) && Bit.is_kinetic_active(st)) || continue
 
-                    rho_v = dg_gll_to_fv(rho_arr, i, j, k, w_gll, Val(ND))
-                    rho_v > 1.0e-12 || continue
-                    mx_v = dg_gll_to_fv(mx_a, i, j, k, w_gll, Val(ND))
-                    my_v = dg_gll_to_fv(my_a, i, j, k, w_gll, Val(ND))
-                    mz_v = dg_gll_to_fv(mz_a, i, j, k, w_gll, Val(ND))
-                    pxx_v = dg_gll_to_fv(pxx_a, i, j, k, w_gll, Val(ND))
-                    pyy_v = dg_gll_to_fv(pyy_a, i, j, k, w_gll, Val(ND))
-                    pzz_v = dg_gll_to_fv(pzz_a, i, j, k, w_gll, Val(ND))
-                    p_ion_v = max(0.0, (pxx_v + pyy_v + pzz_v) / 3.0)
+                        rho_v = dg_gll_to_fv(rho_arr, i, j, k, w_gll, Val(ND))
+                        rho_v > 1.0e-12 || continue
+                        mx_v = dg_gll_to_fv(mx_a, i, j, k, w_gll, Val(ND))
+                        my_v = dg_gll_to_fv(my_a, i, j, k, w_gll, Val(ND))
+                        mz_v = dg_gll_to_fv(mz_a, i, j, k, w_gll, Val(ND))
+                        pxx_v = dg_gll_to_fv(pxx_a, i, j, k, w_gll, Val(ND))
+                        pyy_v = dg_gll_to_fv(pyy_a, i, j, k, w_gll, Val(ND))
+                        pzz_v = dg_gll_to_fv(pzz_a, i, j, k, w_gll, Val(ND))
+                        p_ion_v = max(0.0, (pxx_v + pyy_v + pzz_v) / 3.0)
 
-                    bx_v = dg_gll_to_fv(bx_a, i, j, k, w_gll, Val(ND)) + (has_vb0 ? dg_gll_to_fv(b0x_a, i, j, k, w_gll, Val(ND)) : 0.0)
-                    by_v = dg_gll_to_fv(by_a, i, j, k, w_gll, Val(ND)) + (has_vb0 ? dg_gll_to_fv(b0y_a, i, j, k, w_gll, Val(ND)) : 0.0)
-                    bz_v = dg_gll_to_fv(bz_a, i, j, k, w_gll, Val(ND)) + (has_vb0 ? dg_gll_to_fv(b0z_a, i, j, k, w_gll, Val(ND)) : 0.0)
+                        bx_v = dg_gll_to_fv(bx_a, i, j, k, w_gll, Val(ND)) + (has_vb0 ? dg_gll_to_fv(b0x_a, i, j, k, w_gll, Val(ND)) : 0.0)
+                        by_v = dg_gll_to_fv(by_a, i, j, k, w_gll, Val(ND)) + (has_vb0 ? dg_gll_to_fv(b0y_a, i, j, k, w_gll, Val(ND)) : 0.0)
+                        bz_v = dg_gll_to_fv(bz_a, i, j, k, w_gll, Val(ND)) + (has_vb0 ? dg_gll_to_fv(b0z_a, i, j, k, w_gll, Val(ND)) : 0.0)
 
-                    p_par_v = p_ion_v
-                    if use_aniso(Eq)
-                        b2 = bx_v * bx_v + by_v * by_v + bz_v * bz_v
-                        if b2 > 1.0e-24
-                            pxy_v = dg_gll_to_fv(pxy_a, i, j, k, w_gll, Val(ND))
-                            pxz_v = dg_gll_to_fv(pxz_a, i, j, k, w_gll, Val(ND))
-                            pyz_v = dg_gll_to_fv(pyz_a, i, j, k, w_gll, Val(ND))
-                            p_par_v = (
-                                bx_v * bx_v * pxx_v + by_v * by_v * pyy_v + bz_v * bz_v * pzz_v +
-                                    2.0 * (bx_v * by_v * pxy_v + bx_v * bz_v * pxz_v + by_v * bz_v * pyz_v)
-                            ) / b2
+                        p_par_v = p_ion_v
+                        if use_aniso(Eq)
+                            b2 = bx_v * bx_v + by_v * by_v + bz_v * bz_v
+                            if b2 > 1.0e-24
+                                pxy_v = dg_gll_to_fv(pxy_a, i, j, k, w_gll, Val(ND))
+                                pxz_v = dg_gll_to_fv(pxz_a, i, j, k, w_gll, Val(ND))
+                                pyz_v = dg_gll_to_fv(pyz_a, i, j, k, w_gll, Val(ND))
+                                p_par_v = (
+                                    bx_v * bx_v * pxx_v + by_v * by_v * pyy_v + bz_v * bz_v * pzz_v +
+                                        2.0 * (bx_v * by_v * pxy_v + bx_v * bz_v * pxz_v + by_v * bz_v * pyz_v)
+                                ) / b2
+                            end
                         end
+
+                        ne_v = dg_gll_to_fv(ne_a, i, j, k, w_gll, Val(ND))
+                        pe_v = pe_eq ? dg_gll_to_fv(pe_a, i, j, k, w_gll, Val(ND)) :
+                            (Te_v > 0.0 ? (is_adi ? Te_v * max(ne_v, vlasov.n_floor)^ge_v : Te_v * max(ne_v, vlasov.n_floor)) : 0.0)
+
+                        b0f = has_fb0 ? eval_b0(phys, cell_center(plo, dx, i, j, kc)...) : (0.0, 0.0, 0.0)
+                        eff_alpha = has_blend ? alpha_f * w_a[i, j, kc, 1] : alpha_f
+                        eff_alpha > 0.0 || continue
+
+                        inv_m = bridge.inv_rho * bridge.inv_v
+                        _write_boltzx_fluid_cell!(
+                            u_arr, i, j, kc,
+                            rho_v * bridge.inv_rho, mx_v * inv_m, my_v * inv_m, mz_v * inv_m,
+                            bx_v * bridge.inv_B - b0f[1], by_v * bridge.inv_B - b0f[2], bz_v * bridge.inv_B - b0f[3],
+                            p_ion_v * bridge.inv_P, p_par_v * bridge.inv_P, pe_v * bridge.inv_P,
+                            eff_alpha, Eq,
+                        )
                     end
-
-                    ne_v = dg_gll_to_fv(ne_a, i, j, k, w_gll, Val(ND))
-                    pe_v = pe_eq ? dg_gll_to_fv(pe_a, i, j, k, w_gll, Val(ND)) :
-                        (Te_v > 0.0 ? (is_adi ? Te_v * max(ne_v, vlasov.n_floor)^ge_v : Te_v * max(ne_v, vlasov.n_floor)) : 0.0)
-
-                    b0f = has_fb0 ? eval_b0(phys, cell_center(plo, dx, i, j, kc)...) : (0.0, 0.0, 0.0)
-                    eff_alpha = has_blend ? alpha_f * w_a[i, j, kc, 1] : alpha_f
-                    eff_alpha > 0.0 || continue
-
-                    inv_m = bridge.inv_rho * bridge.inv_v
-                    _write_boltzx_fluid_cell!(
-                        u_arr, i, j, kc,
-                        rho_v * bridge.inv_rho, mx_v * inv_m, my_v * inv_m, mz_v * inv_m,
-                        bx_v * bridge.inv_B - b0f[1], by_v * bridge.inv_B - b0f[2], bz_v * bridge.inv_B - b0f[3],
-                        p_ion_v * bridge.inv_P, p_par_v * bridge.inv_P, pe_v * bridge.inv_P,
-                        eff_alpha, Eq,
-                    )
                 end
             end
         end

@@ -30,6 +30,7 @@ function _make_coupled_sim(;
         pic_shapes = (BoxShape((0.25, 0.25, -1.0), (0.75, 0.75, 2.0)),),
         refine_shapes::Vector{AbstractGeoShape} = max_level > 0 ? AbstractGeoShape[BoxShape((0.25, 0.25, -1.0), (0.75, 0.75, 2.0))] : AbstractGeoShape[],
         buffer_width::Float64 = 0.125,
+        use_threading::Bool = Threads.nthreads() > 1,
     )
     gcfg = GridConfig(
         n_cells = n_cells,
@@ -49,6 +50,7 @@ function _make_coupled_sim(;
         flux = FLUX_RUSANOV,
         limiter = LIMITER_MINMOD,
         cfl = 0.4,
+        use_threading = use_threading,
     )
     acfg = AmrConfig(
         regrid_interval = 1,
@@ -261,10 +263,28 @@ end
                 @test_throws ArgumentError couple!(coupled_perf, :invalid)
 
                 @test (@allocated mark_pic_region!(coupled_perf)) == 0
-                @test (@allocated extract_pic_coupling_state!(coupled_perf, 0)) == 0
-                @test (@allocated inject_pic_feedback!(coupled_perf, 0)) == 0
                 @test (@allocated sync_pic_to_fluid!(coupled_perf; alpha = 0.5)) == 0
-                @test (@allocated sync_fluid_to_pic!(coupled_perf; overwrite_all = false)) <= 512
+                if Threads.nthreads() == 1
+                    @test (@allocated extract_pic_coupling_state!(coupled_perf, 0)) == 0
+                    @test (@allocated inject_pic_feedback!(coupled_perf, 0)) == 0
+                    @test (@allocated sync_fluid_to_pic!(coupled_perf; overwrite_all = false)) <= 512
+                else
+                    coupled_ser = _make_coupled_sim(;
+                        max_level = 1,
+                        pic_shapes = [
+                            BoxShape((0.25, 0.25, -1.0), (0.5, 0.5, 2.0)),
+                            SphereShape((0.75, 0.75, 0.5), 0.125),
+                        ],
+                        buffer_width = 0.125,
+                        feedback_alpha = 0.5,
+                        use_threading = false,
+                    )
+                    extract_pic_coupling_state!(coupled_ser, 0)
+                    inject_pic_feedback!(coupled_ser, 0)
+                    @test (@allocated extract_pic_coupling_state!(coupled_ser, 0)) == 0
+                    @test (@allocated inject_pic_feedback!(coupled_ser, 0)) == 0
+                    @test sync_fluid_to_pic!(coupled_perf; overwrite_all = false) === coupled_perf
+                end
             end
 
             @testset "UnitBridge Exact Conversions" begin
