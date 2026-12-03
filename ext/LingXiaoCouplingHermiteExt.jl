@@ -201,7 +201,7 @@ function CoupledMhdHermiteSimulation(
         fluid::FluidSolver{Eq};
         Nv::Union{Int, NTuple{3, Int}} = (5, 5, 5),
         P::Int = 2,
-        FT::Type{<:AbstractFloat} = Float64,
+        FT::Type{<:AbstractFloat} = AMReX.AMREX_REAL_TYPE,
         species::Union{Nothing, Vector{<:HermiteSpecies}} = nothing,
         mass_ratio::Real = 25.0,
         wpe_wce::Real = 2.0,

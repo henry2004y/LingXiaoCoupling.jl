@@ -3,7 +3,7 @@ module LingXiaoCouplingHermiteKAExt
 using KernelAbstractions: KernelAbstractions, @index, @kernel, @localmem, @synchronize
 using AMReX: AMReX
 using LingXiaoBase: Bit
-using LingXiaoFluid: AbstractSingleFluidMhd, FluidSolver, MultiIonEq, cell_center,
+using LingXiaoFluid: LingXiaoFluid, AbstractSingleFluidMhd, FluidSolver, MultiIonEq, cell_center,
     eval_b0, has_b0, iBx, iBy, iBz, iFluidMx, iFluidMy, iFluidMz, iFluidP, iFluidRho,
     iP, iPe, iPpar, iRho, iRhoUx, iRhoUy, iRhoUz, use_aniso, use_pe
 using LingXiaoHermite: HermiteGrid, HermiteSimulation
@@ -17,6 +17,32 @@ import LingXiaoCoupling: _gpu_auto_hermite_vth_max, _gpu_copy_species_C_overlap!
 
 const KA = KernelAbstractions
 const LC = LingXiaoCoupling
+const LF = LingXiaoFluid
+const _FT = AMReX.AMREX_REAL_TYPE
+
+struct _GpuBridge{FT <: AbstractFloat}
+    s_t::FT
+    s_rho::FT
+    s_v::FT
+    s_P::FT
+    s_B::FT
+    s_E::FT
+    s_J::FT
+    inv_t::FT
+    inv_rho::FT
+    inv_v::FT
+    inv_P::FT
+    inv_B::FT
+    inv_E::FT
+    inv_J::FT
+end
+
+@inline function _gpu_bridge(::Type{FT}, b::UnitBridge)::_GpuBridge{FT} where {FT <: AbstractFloat}
+    return _GpuBridge{FT}(
+        FT(b.s_t), FT(b.s_rho), FT(b.s_v), FT(b.s_P), FT(b.s_B), FT(b.s_E), FT(b.s_J),
+        FT(b.inv_t), FT(b.inv_rho), FT(b.inv_v), FT(b.inv_P), FT(b.inv_B), FT(b.inv_E), FT(b.inv_J),
+    )
+end
 
 const _MF_DESC_CACHE = WeakKeyDict{Any, Any}()
 const _B0_MF_CACHE = WeakKeyDict{Any, Any}()
@@ -112,15 +138,24 @@ function _get_fluid_tabulated_b0_mf(fluid::FluidSolver, lev::Int)
     return dev_mf
 end
 
+@inline function _needs_tabulated_b0(phys)::Bool
+    has_b0(phys) || return false
+    !isbitstype(typeof(phys)) && return true
+    if _FT !== Float64 && hasfield(typeof(phys), :b0_field) && getfield(phys, :b0_field) !== nothing
+        return true
+    end
+    return false
+end
+
 function _device_b0_args(fluid::FluidSolver, lev::Int, fallback_mf)
     phys = fluid.phys
     if !has_b0(phys)
-        return (false, false, phys, _get_desc(fallback_mf))
-    elseif !isbitstype(typeof(phys))
+        return (false, false, LF._to_precision(_FT, phys), _get_desc(fallback_mf))
+    elseif _needs_tabulated_b0(phys)
         tab_mf = _get_fluid_tabulated_b0_mf(fluid, lev)
         return (true, true, nothing, _get_desc(tab_mf))
     end
-    return (true, false, phys, _get_desc(fallback_mf))
+    return (true, false, LF._to_precision(_FT, phys), _get_desc(fallback_mf))
 end
 
 @inline function _eval_fluid_b0_dev(
@@ -128,31 +163,32 @@ end
         use_tab_b0::Bool,
         phys_dev::Ph,
         b0_tab_arr,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         i::Int,
         j::Int,
         k::Int,
-    )::NTuple{3, Float64} where {Ph}
+    )::NTuple{3, FT} where {Ph, FT <: AbstractFloat}
     if !has_fb0
-        return (0.0, 0.0, 0.0)
+        return (zero(FT), zero(FT), zero(FT))
     elseif use_tab_b0 || phys_dev === nothing
         @inbounds return (
-            Float64(b0_tab_arr[i, j, k, 1]),
-            Float64(b0_tab_arr[i, j, k, 2]),
-            Float64(b0_tab_arr[i, j, k, 3]),
+            FT(b0_tab_arr[i, j, k, 1]),
+            FT(b0_tab_arr[i, j, k, 2]),
+            FT(b0_tab_arr[i, j, k, 3]),
         )
     end
     xc, yc, zc = cell_center(plo, dx, i, j, k)
-    return eval_b0(phys_dev, xc, yc, zc)
+    b = eval_b0(phys_dev, xc, yc, zc)
+    return (FT(b[1]), FT(b[2]), FT(b[3]))
 end
 
 @inline function _fluid_eb_cell_dev(
         u0_a, u1_a, phys_dev::Ph, b0_tab_arr, i::Int, j::Int, k::Int,
-        plo::NTuple{3, Float64}, dx::NTuple{3, Float64},
-        t_frac::Float64, has_snap::Bool, has_fb0::Bool, use_tab_b0::Bool,
-        bridge::UnitBridge, ::Type{Eq},
-    ) where {Ph, Eq}
+        plo::NTuple{3, FT}, dx::NTuple{3, FT},
+        t_frac::FT, has_snap::Bool, has_fb0::Bool, use_tab_b0::Bool,
+        bridge::_GpuBridge{FT}, ::Type{Eq},
+    ) where {Ph, Eq, FT <: AbstractFloat}
     _, ux_M, uy_M, uz_M, _, _, _, _, _ = _mhd_bulk_state(u0_a, u1_a, i, j, k, t_frac, has_snap, Eq)
     bx_M = _mhd_val(u0_a, u1_a, i, j, k, iBx(Eq), t_frac, has_snap)
     by_M = _mhd_val(u0_a, u1_a, i, j, k, iBy(Eq), t_frac, has_snap)
@@ -170,7 +206,7 @@ end
     )
 end
 
-@inline function _write_const_nodes_dev!(arr, i::Int, j::Int, k::Int, nn::Int, val::Float64)
+@inline function _write_const_nodes_dev!(arr, i::Int, j::Int, k::Int, nn::Int, val::FT) where {FT <: AbstractFloat}
     @inbounds for s in 1:nn
         arr[i, j, k, s] = val
     end
@@ -303,12 +339,12 @@ end
         ex_entries, ey_entries, ez_entries,
         bx_entries, by_entries, bz_entries,
         u1_entries, u0_entries, b0_tab_entries,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::Ph,
         ::Type{Eq},
-        bridge::UnitBridge,
-        t_frac::Float64,
+        bridge::_GpuBridge{FT},
+        t_frac::FT,
         has_snap::Bool,
         has_fb0::Bool,
         use_tab_b0::Bool,
@@ -316,7 +352,7 @@ end
         is_f2d::Bool,
         ::Val{ND},
         stride_z::Int,
-    ) where {Ph, Eq, ND}
+    ) where {Ph, Eq, ND, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx = (K_fab - 1) ÷ stride_z + 1
     k0 = (K_fab - 1) % stride_z
@@ -387,8 +423,8 @@ function _gpu_fill_hermite_em_ghosts_from_fluid!(
     has_snap = snap.valid && cfg.time_interp_mhd && length(snap.state_t0) == nlev
     src_u1 = fluid.state_new[L]
     src_u0 = has_snap ? snap.state_t0[L] : src_u1
-    plo = AMReX.prob_lo(fgrid, lev)
-    dx = AMReX.cell_size(fgrid, lev)
+    plo = _FT.(AMReX.prob_lo(fgrid, lev))
+    dx = _FT.(AMReX.cell_size(fgrid, lev))
     nn = hgrid.P^ND
     is_f2d = (ND <= 2)
 
@@ -415,7 +451,7 @@ function _gpu_fill_hermite_em_ghosts_from_fluid!(
             d_ex.entries, d_ey.entries, d_ez.entries,
             d_bx.entries, d_by.entries, d_bz.entries,
             d_u1.entries, d_u0.entries, d_b0tab.entries,
-            plo, dx, phys_dev, Eq, bridge, t_frac, has_snap, has_fb0, use_tab_b0,
+            plo, dx, phys_dev, Eq, _gpu_bridge(_FT, bridge), _FT(t_frac), has_snap, has_fb0, use_tab_b0,
             nn, is_f2d, Val(ND), sz;
             ndrange = (sx, sy, sz * d_ex.n_fabs),
         )
@@ -427,12 +463,12 @@ end
         ex_entries, ey_entries, ez_entries,
         bx_entries, by_entries, bz_entries,
         u1_entries, u0_entries, cs_entries, b0_tab_entries,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::Ph,
         ::Type{Eq},
-        bridge::UnitBridge,
-        t_frac::Float64,
+        bridge::_GpuBridge{FT},
+        t_frac::FT,
         has_snap::Bool,
         has_fb0::Bool,
         use_tab_b0::Bool,
@@ -440,7 +476,7 @@ end
         nn::Int,
         is_f2d::Bool,
         max_nz::Int,
-    ) where {Ph, Eq}
+    ) where {Ph, Eq, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(I, J, K_fab, max_nz)
     e = ex_entries[fab_idx]
@@ -498,8 +534,8 @@ function _gpu_write_hermite_exterior_em_from_fluid!(
     src_u1 = fluid.state_new[L]
     src_u0 = has_snap ? snap.state_t0[L] : src_u1
     cs = fgrid.cell_status[L]
-    plo = AMReX.prob_lo(fgrid, lev)
-    dx = AMReX.cell_size(fgrid, lev)
+    plo = _FT.(AMReX.prob_lo(fgrid, lev))
+    dx = _FT.(AMReX.cell_size(fgrid, lev))
     nn = hgrid.P^ND
     is_f2d = (ND <= 2)
 
@@ -522,7 +558,7 @@ function _gpu_write_hermite_exterior_em_from_fluid!(
             d_ex.entries, d_ey.entries, d_ez.entries,
             d_bx.entries, d_by.entries, d_bz.entries,
             d_u1.entries, d_u0.entries, d_cs.entries, d_b0tab.entries,
-            plo, dx, phys_dev, Eq, bridge, t_frac, has_snap, has_fb0, use_tab_b0,
+            plo, dx, phys_dev, Eq, _gpu_bridge(_FT, bridge), _FT(t_frac), has_snap, has_fb0, use_tab_b0,
             overwrite_all, nn, is_f2d,
         )
     end
@@ -535,44 +571,45 @@ end
 
 @inline function _curl_B_cell_M_dev(
         u0_a, u1_a, i::Int, j::Int, kc::Int,
-        inv_2dx::NTuple{3, Float64}, t_frac::Float64, has_snap::Bool,
+        inv_2dx::NTuple{3, FT}, t_frac::FT, has_snap::Bool,
         ::Val{ND}, ::Type{Eq},
-    ) where {ND, Eq}
+    ) where {ND, Eq, FT <: AbstractFloat}
     ix_lo, ix_hi = first(axes(u1_a, 1)), last(axes(u1_a, 1))
     iy_lo, iy_hi = first(axes(u1_a, 2)), last(axes(u1_a, 2))
     iz_lo, iz_hi = first(axes(u1_a, 3)), last(axes(u1_a, 3))
     k_s = ND <= 2 ? 0 : kc
 
-    dby_dx = 0.0
-    dbz_dx = 0.0
+    z0 = zero(FT)
+    dby_dx = z0
+    dbz_dx = z0
     if ix_hi > ix_lo
         im = max(i - 1, ix_lo)
         ip = min(i + 1, ix_hi)
-        s_x = (ip > im) ? inv_2dx[1] : 0.0
+        s_x = (ip > im) ? inv_2dx[1] : z0
         dby_dx = (_mhd_val(u0_a, u1_a, ip, j, k_s, iBy(Eq), t_frac, has_snap) -
                   _mhd_val(u0_a, u1_a, im, j, k_s, iBy(Eq), t_frac, has_snap)) * s_x
         dbz_dx = (_mhd_val(u0_a, u1_a, ip, j, k_s, iBz(Eq), t_frac, has_snap) -
                   _mhd_val(u0_a, u1_a, im, j, k_s, iBz(Eq), t_frac, has_snap)) * s_x
     end
 
-    dbx_dy = 0.0
-    dbz_dy = 0.0
+    dbx_dy = z0
+    dbz_dy = z0
     if ND >= 2 && iy_hi > iy_lo
         jm = max(j - 1, iy_lo)
         jp = min(j + 1, iy_hi)
-        s_y = (jp > jm) ? inv_2dx[2] : 0.0
+        s_y = (jp > jm) ? inv_2dx[2] : z0
         dbx_dy = (_mhd_val(u0_a, u1_a, i, jp, k_s, iBx(Eq), t_frac, has_snap) -
                   _mhd_val(u0_a, u1_a, i, jm, k_s, iBx(Eq), t_frac, has_snap)) * s_y
         dbz_dy = (_mhd_val(u0_a, u1_a, i, jp, k_s, iBz(Eq), t_frac, has_snap) -
                   _mhd_val(u0_a, u1_a, i, jm, k_s, iBz(Eq), t_frac, has_snap)) * s_y
     end
 
-    dbx_dz = 0.0
-    dby_dz = 0.0
+    dbx_dz = z0
+    dby_dz = z0
     if ND == 3 && iz_hi > iz_lo
         km = max(kc - 1, iz_lo)
         kp = min(kc + 1, iz_hi)
-        s_z = (kp > km) ? inv_2dx[3] : 0.0
+        s_z = (kp > km) ? inv_2dx[3] : z0
         dbx_dz = (_mhd_val(u0_a, u1_a, i, j, kp, iBx(Eq), t_frac, has_snap) -
                   _mhd_val(u0_a, u1_a, i, j, km, iBx(Eq), t_frac, has_snap)) * s_z
         dby_dz = (_mhd_val(u0_a, u1_a, i, j, kp, iBy(Eq), t_frac, has_snap) -
@@ -583,53 +620,61 @@ end
 
 @inline function _species_maxwellian_params_dev(
         u0_a, u1_a, i::Int, j::Int, kc::Int,
-        inv_2dx::NTuple{3, Float64}, t_frac::Float64, has_snap::Bool,
-        bridge::UnitBridge, te_ti::Float64, wpe_wce::Float64, mu::Float64,
-        qs::Float64, ms::Float64, ::Val{ND}, ::Type{Eq},
-    ) where {ND, Eq}
+        inv_2dx::NTuple{3, FT}, t_frac::FT, has_snap::Bool,
+        bridge::_GpuBridge{FT}, te_ti::FT, wpe_wce::FT, mu::FT,
+        qs::FT, ms::FT, ::Val{ND}, ::Type{Eq},
+    ) where {ND, Eq, FT <: AbstractFloat}
     k_s = ND <= 2 ? 0 : kc
     rho_M, ux_M, uy_M, uz_M, _, _, _, p_M, pe_M = _mhd_bulk_state(u0_a, u1_a, i, j, k_s, t_frac, has_snap, Eq)
     jcx_M, jcy_M, jcz_M = _curl_B_cell_M_dev(u0_a, u1_a, i, j, kc, inv_2dx, t_frac, has_snap, Val(ND), Eq)
 
-    rho_H = max(1.0e-30, rho_M * bridge.s_rho)
-    n_H = rho_H / (mu + 1.0)
-    jfac = bridge.s_B / (wpe_wce * max(n_H, 1.0e-30))
+    o1 = one(FT)
+    rmin = FT(1.0e-30)
+    pmin = FT(1.0e-12)
+    rho_H = max(rmin, rho_M * bridge.s_rho)
+    n_H = rho_H / (mu + o1)
+    jfac = bridge.s_B / (wpe_wce * max(n_H, rmin))
     ux_H = ux_M * bridge.s_v
     uy_H = uy_M * bridge.s_v
     uz_H = uz_M * bridge.s_v
 
-    if qs > 0.0
-        w_j = 1.0 / (mu + 1.0)
+    if qs > zero(FT)
+        w_j = o1 / (mu + o1)
         vx = ux_H + w_j * jcx_M * jfac
         vy = uy_H + w_j * jcy_M * jfac
         vz = uz_H + w_j * jcz_M * jfac
-        p_H = max(1.0e-12, _mhd_pi_value(p_M, Eq, te_ti) * bridge.s_P)
+        p_H = max(pmin, _mhd_pi_value(p_M, Eq, te_ti) * bridge.s_P)
     else
-        w_j = -mu / (mu + 1.0)
+        w_j = -mu / (mu + o1)
         vx = ux_H + w_j * jcx_M * jfac
         vy = uy_H + w_j * jcy_M * jfac
         vz = uz_H + w_j * jcz_M * jfac
-        p_H = max(1.0e-12, _mhd_pe_value(p_M, pe_M, Eq, te_ti) * bridge.s_P)
+        p_H = max(pmin, _mhd_pe_value(p_M, pe_M, Eq, te_ti) * bridge.s_P)
     end
-    vT = sqrt(max(1.0e-12, p_H / max(ms * n_H, 1.0e-30)))
+    vT = sqrt(max(pmin, p_H / max(ms * n_H, rmin)))
     return (n_H, vx, vy, vz, vT)
 end
 
-@inline function _hermite_step(c0::Float64, c1::Float64, k::Int, delta::Float64, r2::Float64)::Float64
-    return sqrt(2.0 / (k + 1)) * delta * c1 + sqrt(k / (k + 1)) * r2 * c0
+@inline function _hermite_step(c0::FT, c1::FT, k::Int, delta::FT, r2::FT)::FT where {FT <: AbstractFloat}
+    two = FT(2)
+    kp1 = FT(k + 1)
+    return sqrt(two / kp1) * delta * c1 + sqrt(FT(k) / kp1) * r2 * c0
 end
 
 @inline function _write_maxwellian_block!(
         C, C0, ix::Int, jy::Int, kz::Int, nn::Int,
         Mx::Int, My::Int, Mz::Int,
-        n_s::Float64, vx::Float64, vy::Float64, vz::Float64, vT::Float64,
-        ux_b::Float64, uy_b::Float64, uz_b::Float64,
-        ax::Float64, ay::Float64, az::Float64,
+        n_s::FT, vx::FT, vy::FT, vz::FT, vT::FT,
+        ux_b::FT, uy_b::FT, uz_b::FT,
+        ax::FT, ay::FT, az::FT,
         ::Type{FT},
-    ) where {FT}
-    dx = (vx - ux_b) / ax; r2x = (2.0 * vT * vT) / (ax * ax) - 1.0; cx_base0 = 1.0 / ax; cx_base1 = sqrt(2.0) * dx * cx_base0
-    dy = (vy - uy_b) / ay; r2y = (2.0 * vT * vT) / (ay * ay) - 1.0; cy_base0 = 1.0 / ay; cy_base1 = sqrt(2.0) * dy * cy_base0
-    dz = (vz - uz_b) / az; r2z = (2.0 * vT * vT) / (az * az) - 1.0; cz_base0 = 1.0 / az; cz_base1 = sqrt(2.0) * dz * cz_base0
+    ) where {FT <: AbstractFloat}
+    o1 = one(FT)
+    two = FT(2)
+    s2 = sqrt(two)
+    dx = (vx - ux_b) / ax; r2x = (two * vT * vT) / (ax * ax) - o1; cx_base0 = o1 / ax; cx_base1 = s2 * dx * cx_base0
+    dy = (vy - uy_b) / ay; r2y = (two * vT * vT) / (ay * ay) - o1; cy_base0 = o1 / ay; cy_base1 = s2 * dy * cy_base0
+    dz = (vz - uz_b) / az; r2z = (two * vT * vT) / (az * az) - o1; cz_base0 = o1 / az; cz_base1 = s2 * dz * cz_base0
 
     cz0 = cz_base0
     cz1 = cz_base1
@@ -689,18 +734,18 @@ end
         rx_lo::Int, ry_lo::Int, rz_lo::Int,
         nx::Int, ny::Int, nz::Int,
         nn::Int, Mx::Int, My::Int, Mz::Int,
-        inv_2dx::NTuple{3, Float64},
-        t_frac::Float64, has_snap::Bool,
-        bridge::UnitBridge, te_ti::Float64, wpe_wce::Float64, mu::Float64,
-        qs::Float64, ms::Float64,
-        ux_b::Float64, uy_b::Float64, uz_b::Float64,
-        ax::Float64, ay::Float64, az::Float64,
+        inv_2dx::NTuple{3, FT},
+        t_frac::FT, has_snap::Bool,
+        bridge::_GpuBridge{FT}, te_ti::FT, wpe_wce::FT, mu::FT,
+        qs::FT, ms::FT,
+        ux_b::FT, uy_b::FT, uz_b::FT,
+        ax::FT, ay::FT, az::FT,
         pred_kind::Int,
         is_f2d::Bool,
         ::Val{ND},
         ::Type{Eq},
         ::Type{FT},
-    ) where {ND, Eq, FT}
+    ) where {ND, Eq, FT <: AbstractFloat}
     ix, jy, kz = @index(Global, NTuple)
     if ix <= nx && jy <= ny && kz <= nz
         ig = rx_lo + ix - 1
@@ -774,9 +819,9 @@ function _gpu_sync_fluid_to_hermite_state!(
                 _sync_hermite_patch_kernel!(backend, wg)(
                     patch.C, patch.C0, d_u1.entries, d_u0.entries, d_cs.entries,
                     fab_idx, first(patch.rx), first(patch.ry), first(patch.rz),
-                    nx, ny, nz, patch.n_nodes, Mx, My, Mz, inv_2dx,
-                    t_frac, has_snap, sim.unit_bridge, te_ti, wpe_wce, mu,
-                    qs, ms, ux_b, uy_b, uz_b, ax, ay, az, pred_kind,
+                    nx, ny, nz, patch.n_nodes, Mx, My, Mz, FT.(inv_2dx),
+                    FT(t_frac), has_snap, _gpu_bridge(FT, sim.unit_bridge), FT(te_ti), FT(wpe_wce), FT(mu),
+                    FT(qs), FT(ms), FT(ux_b), FT(uy_b), FT(uz_b), FT(ax), FT(ay), FT(az), pred_kind,
                     is_f2d, Val(ND), Eq, FT;
                     ndrange = (nx, ny, nz),
                 )
@@ -800,18 +845,18 @@ end
         is_hi::Bool,
         nf::Int,
         Mx::Int, My::Int, Mz::Int,
-        inv_2dx::NTuple{3, Float64},
-        t_frac::Float64, has_snap::Bool,
-        bridge::UnitBridge, te_ti::Float64, wpe_wce::Float64, mu::Float64,
-        qs::Float64, ms::Float64,
-        ux_b::Float64, uy_b::Float64, uz_b::Float64,
-        ax::Float64, ay::Float64, az::Float64,
+        inv_2dx::NTuple{3, FT},
+        t_frac::FT, has_snap::Bool,
+        bridge::_GpuBridge{FT}, te_ti::FT, wpe_wce::FT, mu::FT,
+        qs::FT, ms::FT,
+        ux_b::FT, uy_b::FT, uz_b::FT,
+        ax::FT, ay::FT, az::FT,
         is_f2d::Bool,
         ::Val{ND},
         ::Type{Eq},
         ::Type{FT},
         n_items::Int,
-    ) where {ND, Eq, FT}
+    ) where {ND, Eq, FT <: AbstractFloat}
     idx = @index(Global, Linear)
     if idx <= n_items
         @inbounds begin
@@ -847,9 +892,12 @@ end
             bridge, te_ti, wpe_wce, mu, qs, ms, Val(ND), Eq,
         )
 
-        dx_v = (vx - ux_b) / ax; r2x = (2.0 * vT * vT) / (ax * ax) - 1.0; cx_base0 = 1.0 / ax; cx_base1 = sqrt(2.0) * dx_v * cx_base0
-        dy_v = (vy - uy_b) / ay; r2y = (2.0 * vT * vT) / (ay * ay) - 1.0; cy_base0 = 1.0 / ay; cy_base1 = sqrt(2.0) * dy_v * cy_base0
-        dz_v = (vz - uz_b) / az; r2z = (2.0 * vT * vT) / (az * az) - 1.0; cz_base0 = 1.0 / az; cz_base1 = sqrt(2.0) * dz_v * cz_base0
+        o1 = one(FT)
+        two = FT(2)
+        s2 = sqrt(two)
+        dx_v = (vx - ux_b) / ax; r2x = (two * vT * vT) / (ax * ax) - o1; cx_base0 = o1 / ax; cx_base1 = s2 * dx_v * cx_base0
+        dy_v = (vy - uy_b) / ay; r2y = (two * vT * vT) / (ay * ay) - o1; cy_base0 = o1 / ay; cy_base1 = s2 * dy_v * cy_base0
+        dz_v = (vz - uz_b) / az; r2z = (two * vT * vT) / (az * az) - o1; cz_base0 = o1 / az; cz_base1 = s2 * dz_v * cz_base0
 
         cz0 = cz_base0; cz1 = cz_base1
         for p in 1:Mz
@@ -937,8 +985,8 @@ function _gpu_fill_hermite_uncovered_traces!(
                 first(patch.ry), last(patch.ry),
                 first(patch.rz), last(patch.rz),
                 ax_id, is_hi, patch.n_face, Mx, My, Mz,
-                inv_2dx, t_frac, has_snap, bridge, te_ti, wpe_wce, mu,
-                qs, ms, ux_b, uy_b, uz_b, ax, ay, az, is_f2d, Val(ND), Eq, FT, n_items;
+                FT.(inv_2dx), FT(t_frac), has_snap, _gpu_bridge(FT, bridge), FT(te_ti), FT(wpe_wce), FT(mu),
+                FT(qs), FT(ms), FT(ux_b), FT(uy_b), FT(uz_b), FT(ax), FT(ay), FT(az), is_f2d, Val(ND), Eq, FT, n_items;
                 ndrange = n_items,
             )
         end
@@ -954,10 +1002,11 @@ end
         rex_entries, rey_entries, rez_entries,
         rbx_entries, rby_entries, rbz_entries,
         cs_entries,
+        ::Type{FT},
         nn::Int,
         is_f2d::Bool,
         max_nz::Int,
-    )
+    ) where {FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(I, J, K_fab, max_nz)
     e = rex_entries[fab_idx]
@@ -977,13 +1026,14 @@ end
             rbx_a = rbx_entries[fab_idx].arr
             rby_a = rby_entries[fab_idx].arr
             rbz_a = rbz_entries[fab_idx].arr
+            z0 = zero(FT)
             @inbounds for s in 1:nn
-                rex_a[i, j, k, s] = 0.0
-                rey_a[i, j, k, s] = 0.0
-                rez_a[i, j, k, s] = 0.0
-                rbx_a[i, j, k, s] = 0.0
-                rby_a[i, j, k, s] = 0.0
-                rbz_a[i, j, k, s] = 0.0
+                rex_a[i, j, k, s] = z0
+                rey_a[i, j, k, s] = z0
+                rez_a[i, j, k, s] = z0
+                rbx_a[i, j, k, s] = z0
+                rby_a[i, j, k, s] = z0
+                rbz_a[i, j, k, s] = z0
             end
         end
     end
@@ -1040,7 +1090,7 @@ function _gpu_mask_hermite_rhs!(
             _mask_hermite_fields_rhs_kernel!, backend, d_rex,
             d_rex.entries, d_rey.entries, d_rez.entries,
             d_rbx.entries, d_rby.entries, d_rbz.entries,
-            d_cs.entries, nn, is_f2d,
+            d_cs.entries, _FT, nn, is_f2d,
         )
         for st in hsim.species_states
             for patch in st.patches
@@ -1068,80 +1118,83 @@ end
 # ------------------------------------------------------------------------------
 
 @inline function _dg_gll_to_fv_dev(
-        src_nodes, i::Int, j::Int, k::Int, w_tup::NTuple{P, Float64}, ::Val{1},
-    )::Float64 where {P}
-    acc = 0.0
+        src_nodes, i::Int, j::Int, k::Int, w_tup::NTuple{P, FT}, ::Val{1},
+    )::FT where {P, FT <: AbstractFloat}
+    acc = zero(FT)
     @inbounds for ax in 1:P
-        acc += w_tup[ax] * Float64(src_nodes[i, j, k, ax])
+        acc += w_tup[ax] * FT(src_nodes[i, j, k, ax])
     end
-    return 0.5 * acc
+    return FT(0.5) * acc
 end
 
 @inline function _dg_gll_to_fv_dev(
-        src_nodes, i::Int, j::Int, k::Int, w_tup::NTuple{P, Float64}, ::Val{2},
-    )::Float64 where {P}
-    acc = 0.0
+        src_nodes, i::Int, j::Int, k::Int, w_tup::NTuple{P, FT}, ::Val{2},
+    )::FT where {P, FT <: AbstractFloat}
+    z0 = zero(FT)
+    acc = z0
     s = 0
     @inbounds for ay in 1:P
         wy = w_tup[ay]
-        row = 0.0
+        row = z0
         for ax in 1:P
             s += 1
-            row += w_tup[ax] * Float64(src_nodes[i, j, k, s])
+            row += w_tup[ax] * FT(src_nodes[i, j, k, s])
         end
         acc += wy * row
     end
-    return 0.25 * acc
+    return FT(0.25) * acc
 end
 
 @inline function _dg_gll_to_fv_dev(
-        src_nodes, i::Int, j::Int, k::Int, w_tup::NTuple{P, Float64}, ::Val{3},
-    )::Float64 where {P}
-    acc = 0.0
+        src_nodes, i::Int, j::Int, k::Int, w_tup::NTuple{P, FT}, ::Val{3},
+    )::FT where {P, FT <: AbstractFloat}
+    z0 = zero(FT)
+    acc = z0
     s = 0
     @inbounds for az in 1:P
         wz = w_tup[az]
-        plane = 0.0
+        plane = z0
         for ay in 1:P
             wy = w_tup[ay]
-            row = 0.0
+            row = z0
             for ax in 1:P
                 s += 1
-                row += w_tup[ax] * Float64(src_nodes[i, j, k, s])
+                row += w_tup[ax] * FT(src_nodes[i, j, k, s])
             end
             plane += wy * row
         end
         acc += wz * plane
     end
-    return 0.125 * acc
+    return FT(0.125) * acc
 end
 
 @inline function _write_hermite_fluid_cell_dev!(
         u_arr, i::Int, j::Int, k::Int,
-        rho::Float64, mx::Float64, my::Float64, mz::Float64,
-        bx1::Float64, by1::Float64, bz1::Float64,
-        p_total::Float64, p_par_total::Float64, pe::Float64,
-        eff_alpha::Float64, ::Type{Eq},
-    ) where {Eq <: AbstractSingleFluidMhd}
-    om = 1.0 - eff_alpha
+        rho::T, mx::T, my::T, mz::T,
+        bx1::T, by1::T, bz1::T,
+        p_total::T, p_par_total::T, pe::T,
+        eff_alpha::T, ::Type{Eq},
+    ) where {T <: AbstractFloat, Eq <: AbstractSingleFluidMhd}
+    om = one(T) - eff_alpha
+    pmin = T(1.0e-12)
     @inbounds begin
-        u_arr[i, j, k, iRho(Eq)] = om * u_arr[i, j, k, iRho(Eq)] + eff_alpha * rho
-        u_arr[i, j, k, iRhoUx(Eq)] = om * u_arr[i, j, k, iRhoUx(Eq)] + eff_alpha * mx
-        u_arr[i, j, k, iRhoUy(Eq)] = om * u_arr[i, j, k, iRhoUy(Eq)] + eff_alpha * my
-        u_arr[i, j, k, iRhoUz(Eq)] = om * u_arr[i, j, k, iRhoUz(Eq)] + eff_alpha * mz
-        u_arr[i, j, k, iBx(Eq)] = om * u_arr[i, j, k, iBx(Eq)] + eff_alpha * bx1
-        u_arr[i, j, k, iBy(Eq)] = om * u_arr[i, j, k, iBy(Eq)] + eff_alpha * by1
-        u_arr[i, j, k, iBz(Eq)] = om * u_arr[i, j, k, iBz(Eq)] + eff_alpha * bz1
+        u_arr[i, j, k, iRho(Eq)] = om * T(u_arr[i, j, k, iRho(Eq)]) + eff_alpha * rho
+        u_arr[i, j, k, iRhoUx(Eq)] = om * T(u_arr[i, j, k, iRhoUx(Eq)]) + eff_alpha * mx
+        u_arr[i, j, k, iRhoUy(Eq)] = om * T(u_arr[i, j, k, iRhoUy(Eq)]) + eff_alpha * my
+        u_arr[i, j, k, iRhoUz(Eq)] = om * T(u_arr[i, j, k, iRhoUz(Eq)]) + eff_alpha * mz
+        u_arr[i, j, k, iBx(Eq)] = om * T(u_arr[i, j, k, iBx(Eq)]) + eff_alpha * bx1
+        u_arr[i, j, k, iBy(Eq)] = om * T(u_arr[i, j, k, iBy(Eq)]) + eff_alpha * by1
+        u_arr[i, j, k, iBz(Eq)] = om * T(u_arr[i, j, k, iBz(Eq)]) + eff_alpha * bz1
         if use_pe(Eq)
-            pe_w = max(1.0e-12, pe)
-            pi_w = max(1.0e-12, p_total - pe)
-            u_arr[i, j, k, iPe(Eq)] = om * u_arr[i, j, k, iPe(Eq)] + eff_alpha * pe_w
-            u_arr[i, j, k, iP(Eq)] = om * u_arr[i, j, k, iP(Eq)] + eff_alpha * pi_w
+            pe_w = max(pmin, pe)
+            pi_w = max(pmin, p_total - pe)
+            u_arr[i, j, k, iPe(Eq)] = om * T(u_arr[i, j, k, iPe(Eq)]) + eff_alpha * pe_w
+            u_arr[i, j, k, iP(Eq)] = om * T(u_arr[i, j, k, iP(Eq)]) + eff_alpha * pi_w
         else
-            u_arr[i, j, k, iP(Eq)] = om * u_arr[i, j, k, iP(Eq)] + eff_alpha * max(1.0e-12, p_total)
+            u_arr[i, j, k, iP(Eq)] = om * T(u_arr[i, j, k, iP(Eq)]) + eff_alpha * max(pmin, p_total)
         end
         if use_aniso(Eq)
-            u_arr[i, j, k, iPpar(Eq)] = om * u_arr[i, j, k, iPpar(Eq)] + eff_alpha * max(1.0e-12, p_par_total)
+            u_arr[i, j, k, iPpar(Eq)] = om * T(u_arr[i, j, k, iPpar(Eq)]) + eff_alpha * max(pmin, p_par_total)
         end
     end
     return nothing
@@ -1149,34 +1202,39 @@ end
 
 @inline function _write_hermite_fluid_cell_dev!(
         u_arr, i::Int, j::Int, k::Int,
-        rho::Float64, mx::Float64, my::Float64, mz::Float64,
-        bx1::Float64, by1::Float64, bz1::Float64,
-        p_total::Float64, p_par_total::Float64, pe::Float64,
-        eff_alpha::Float64, ::Type{MultiIonEq{NF, UsePe}},
-    ) where {NF, UsePe}
+        rho::T, mx::T, my::T, mz::T,
+        bx1::T, by1::T, bz1::T,
+        p_total::T, p_par_total::T, pe::T,
+        eff_alpha::T, ::Type{MultiIonEq{NF, UsePe}},
+    ) where {T <: AbstractFloat, NF, UsePe}
     Eq = MultiIonEq{NF, UsePe}
-    om = 1.0 - eff_alpha
+    om = one(T) - eff_alpha
     _ = p_par_total
-    p_ions = max(1.0e-12, UsePe ? (p_total - pe) : p_total)
+    z0 = zero(T)
+    pmin = T(1.0e-12)
+    rmin = T(1.0e-30)
+    inv_nf = inv(T(NF))
+    p_ions = max(pmin, UsePe ? (p_total - pe) : p_total)
     @inbounds begin
-        rho_old = 0.0
+        rho_old = z0
         for f in 1:NF
-            rho_old += max(0.0, u_arr[i, j, k, iFluidRho(Eq, f)])
+            rho_old += max(z0, T(u_arr[i, j, k, iFluidRho(Eq, f)]))
         end
-        inv_old = rho_old > 1.0e-30 ? inv(rho_old) : inv(Float64(NF))
+        inv_old = rho_old > rmin ? inv(rho_old) : inv_nf
         for f in 1:NF
-            w_f = rho_old > 1.0e-30 ? max(0.0, u_arr[i, j, k, iFluidRho(Eq, f)]) * inv_old : inv(Float64(NF))
-            u_arr[i, j, k, iFluidRho(Eq, f)] = om * u_arr[i, j, k, iFluidRho(Eq, f)] + eff_alpha * (w_f * rho)
-            u_arr[i, j, k, iFluidMx(Eq, f)] = om * u_arr[i, j, k, iFluidMx(Eq, f)] + eff_alpha * (w_f * mx)
-            u_arr[i, j, k, iFluidMy(Eq, f)] = om * u_arr[i, j, k, iFluidMy(Eq, f)] + eff_alpha * (w_f * my)
-            u_arr[i, j, k, iFluidMz(Eq, f)] = om * u_arr[i, j, k, iFluidMz(Eq, f)] + eff_alpha * (w_f * mz)
-            u_arr[i, j, k, iFluidP(Eq, f)] = om * u_arr[i, j, k, iFluidP(Eq, f)] + eff_alpha * max(1.0e-12, w_f * p_ions)
+            rf = T(u_arr[i, j, k, iFluidRho(Eq, f)])
+            w_f = rho_old > rmin ? max(z0, rf) * inv_old : inv_nf
+            u_arr[i, j, k, iFluidRho(Eq, f)] = om * rf + eff_alpha * (w_f * rho)
+            u_arr[i, j, k, iFluidMx(Eq, f)] = om * T(u_arr[i, j, k, iFluidMx(Eq, f)]) + eff_alpha * (w_f * mx)
+            u_arr[i, j, k, iFluidMy(Eq, f)] = om * T(u_arr[i, j, k, iFluidMy(Eq, f)]) + eff_alpha * (w_f * my)
+            u_arr[i, j, k, iFluidMz(Eq, f)] = om * T(u_arr[i, j, k, iFluidMz(Eq, f)]) + eff_alpha * (w_f * mz)
+            u_arr[i, j, k, iFluidP(Eq, f)] = om * T(u_arr[i, j, k, iFluidP(Eq, f)]) + eff_alpha * max(pmin, w_f * p_ions)
         end
-        u_arr[i, j, k, iBx(Eq)] = om * u_arr[i, j, k, iBx(Eq)] + eff_alpha * bx1
-        u_arr[i, j, k, iBy(Eq)] = om * u_arr[i, j, k, iBy(Eq)] + eff_alpha * by1
-        u_arr[i, j, k, iBz(Eq)] = om * u_arr[i, j, k, iBz(Eq)] + eff_alpha * bz1
+        u_arr[i, j, k, iBx(Eq)] = om * T(u_arr[i, j, k, iBx(Eq)]) + eff_alpha * bx1
+        u_arr[i, j, k, iBy(Eq)] = om * T(u_arr[i, j, k, iBy(Eq)]) + eff_alpha * by1
+        u_arr[i, j, k, iBz(Eq)] = om * T(u_arr[i, j, k, iBz(Eq)]) + eff_alpha * bz1
         if UsePe
-            u_arr[i, j, k, iPe(Eq)] = om * u_arr[i, j, k, iPe(Eq)] + eff_alpha * max(1.0e-12, pe)
+            u_arr[i, j, k, iPe(Eq)] = om * T(u_arr[i, j, k, iPe(Eq)]) + eff_alpha * max(pmin, pe)
         end
     end
     return nothing
@@ -1188,21 +1246,21 @@ end
         pxx_entries, pyy_entries, pzz_entries,
         pxy_entries, pxz_entries, pyz_entries, pe_entries,
         bx_entries, by_entries, bz_entries, b0_tab_entries,
-        w_gll::NTuple{P, Float64},
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        w_gll::NTuple{P, FT},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::Ph,
         ::Type{Eq},
         ::Val{ND},
-        bridge::UnitBridge,
-        alpha_f::Float64,
+        bridge::_GpuBridge{FT},
+        alpha_f::FT,
         has_fb0::Bool,
         use_tab_b0::Bool,
         has_blend::Bool,
         aniso::Bool,
         is_f2d::Bool,
         max_nz::Int,
-    ) where {P, Ph, Eq, ND}
+    ) where {P, Ph, Eq, ND, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(I, J, K_fab, max_nz)
     e = u_entries[fab_idx]
@@ -1219,8 +1277,10 @@ end
         @inbounds st_b = cs_a[i, j, kc, 1]
         if Bit.is_true_leaf(st_b) && Bit.is_kinetic_active(st_b)
             w_a = w_entries[fab_idx].arr
-            @inbounds eff_alpha = has_blend ? alpha_f * Float64(w_a[i, j, kc, 1]) : alpha_f
-            if eff_alpha > 0.0
+            @inbounds eff_alpha = has_blend ? alpha_f * FT(w_a[i, j, kc, 1]) : alpha_f
+            if eff_alpha > zero(FT)
+                inv3 = inv(FT(3))
+                two = FT(2)
                 u_arr = e.arr
                 rho_v = _dg_gll_to_fv_dev(rho_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
                 mx_v = _dg_gll_to_fv_dev(mx_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
@@ -1230,7 +1290,7 @@ end
                 pyy_v = _dg_gll_to_fv_dev(pyy_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
                 pzz_v = _dg_gll_to_fv_dev(pzz_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
                 pe_v = _dg_gll_to_fv_dev(pe_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
-                p_tot = (pxx_v + pyy_v + pzz_v) / 3.0
+                p_tot = (pxx_v + pyy_v + pzz_v) * inv3
 
                 bx_v = _dg_gll_to_fv_dev(bx_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
                 by_v = _dg_gll_to_fv_dev(by_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
@@ -1239,13 +1299,13 @@ end
                 p_par_v = p_tot
                 if aniso
                     b2 = bx_v * bx_v + by_v * by_v + bz_v * bz_v
-                    if b2 > 1.0e-24
+                    if b2 > FT(1.0e-24)
                         pxy_v = _dg_gll_to_fv_dev(pxy_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
                         pxz_v = _dg_gll_to_fv_dev(pxz_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
                         pyz_v = _dg_gll_to_fv_dev(pyz_entries[fab_idx].arr, i, j, k, w_gll, Val(ND))
                         p_par_v = (
                             bx_v * bx_v * pxx_v + by_v * by_v * pyy_v + bz_v * bz_v * pzz_v +
-                                2.0 * (bx_v * by_v * pxy_v + bx_v * bz_v * pxz_v + by_v * bz_v * pyz_v)
+                                two * (bx_v * by_v * pxy_v + bx_v * bz_v * pxz_v + by_v * bz_v * pyz_v)
                         ) / b2
                     end
                 end
@@ -1283,14 +1343,14 @@ function _gpu_sync_hermite_to_fluid_lev!(
     hgrid = hsim.grid
     u_mf = fluid.state_new[L]
     cs = fgrid.cell_status[L]
-    plo = AMReX.prob_lo(fgrid, lev)
-    dx = AMReX.cell_size(fgrid, lev)
+    plo = _FT.(AMReX.prob_lo(fgrid, lev))
+    dx = _FT.(AMReX.cell_size(fgrid, lev))
     has_blend = region.blend_width > 0.0 && length(sdf_weights) >= L
     sdf_mf = has_blend ? sdf_weights[L] : u_mf
     is_f2d = (ND <= 2)
     aniso = use_aniso(Eq)
     P = hgrid.P
-    w_tup = ntuple(q -> Float64(hsim.basis_f64.w[q]), Val(P))
+    w_tup = ntuple(q -> _FT(hsim.basis_f64.w[q]), Val(P))
 
     d_u = _get_desc(u_mf)
     d_u.n_fabs == 0 && return nothing
@@ -1321,7 +1381,7 @@ function _gpu_sync_hermite_to_fluid_lev!(
             d_pxx.entries, d_pyy.entries, d_pzz.entries,
             d_pxy.entries, d_pxz.entries, d_pyz.entries, d_pe.entries,
             d_bx.entries, d_by.entries, d_bz.entries, d_b0tab.entries,
-            w_tup, plo, dx, phys_dev, Eq, Val(ND), bridge, alpha_f,
+            w_tup, plo, dx, phys_dev, Eq, Val(ND), _gpu_bridge(_FT, bridge), _FT(alpha_f),
             has_fb0, use_tab_b0, has_blend, aniso, is_f2d,
         )
     end
@@ -1339,7 +1399,8 @@ end
         rx_lo::Int, ry_lo::Int, rz_lo::Int,
         nx::Int, ny::Int, nz::Int,
         tot_comp::Int, c0::Int, nc::Int,
-    )
+        ::Type{DSTFT},
+    ) where {DSTFT <: AbstractFloat}
     c, ix, jy, kz = @index(Global, NTuple)
     if c <= nc && ix <= nx && jy <= ny && kz <= nz
         @inbounds arr = mf_entries[fab_idx].arr
@@ -1347,7 +1408,7 @@ end
         jg = ry_lo + jy - 1
         kg = rz_lo + kz - 1
         base = ((ix - 1) + nx * ((jy - 1) + ny * (kz - 1))) * tot_comp + (c0 - 1)
-        @inbounds arr[ig, jg, kg, c] = Float64(C[base + c])
+        @inbounds arr[ig, jg, kg, c] = DSTFT(C[base + c])
     end
 end
 
@@ -1411,7 +1472,7 @@ function _gpu_copy_species_C_overlap!(
                 _pack_C_chunk_kernel!(backend, (clamp(nc, 1, 32), 1, 1, 1))(
                     d_old.entries, p.C, fab_idx,
                     first(p.rx), first(p.ry), first(p.rz),
-                    nx, ny, nz, tot_comp, c0, nc;
+                    nx, ny, nz, tot_comp, c0, nc, _FT;
                     ndrange = (nc, nx, ny, nz),
                 )
             end
@@ -1422,7 +1483,7 @@ function _gpu_copy_species_C_overlap!(
                 _pack_C_chunk_kernel!(backend, (clamp(nc, 1, 32), 1, 1, 1))(
                     d_new.entries, p.C, fab_idx,
                     first(p.rx), first(p.ry), first(p.rz),
-                    nx, ny, nz, tot_comp, c0, nc;
+                    nx, ny, nz, tot_comp, c0, nc, _FT;
                     ndrange = (nc, nx, ny, nz),
                 )
             end

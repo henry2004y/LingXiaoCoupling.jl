@@ -17,6 +17,7 @@ if IS_GPU_MODE
 end
 
 using AMReX: AMReX
+const IS_SP = AMReX.AMREX_REAL_TYPE === Float32
 using IonosphereElectrodynamics: IonosphereConfig, IonosphereSolver, UniformConductance
 using LingXiaoBase: AbstractGeoShape, Bit, BoxShape, DynamicRegionShape,
     contains_point, grid, simulation_step, simulation_time
@@ -58,7 +59,7 @@ function _mf_to_host_dict(mf::AMReX.JlMultiFab)
     return out
 end
 
-function _assert_mf_parity(ref::Dict{Int, Array{Float64, 4}}, got::Dict{Int, Array{Float64, 4}}; rtol = 1.0e-10, atol = 1.0e-10)
+function _assert_mf_parity(ref::Dict{Int, Array{Float64, 4}}, got::Dict{Int, Array{Float64, 4}}; rtol = IS_SP ? 1.0e-4 : 1.0e-10, atol = IS_SP ? 1.0e-4 : 1.0e-10)
     @test sort!(collect(keys(ref))) == sort!(collect(keys(got)))
     max_err = 0.0
     ok = true
@@ -410,7 +411,7 @@ try
             end
             @testset "Coupled Ionosphere FAC Parity" begin
                 @test all(isfinite, got["iono_jr"])
-                @test isapprox(ref["iono_jr"], got["iono_jr"]; rtol = 1.0e-10, atol = 1.0e-10)
+                @test isapprox(ref["iono_jr"], got["iono_jr"]; rtol = IS_SP ? 1.0e-4 : 1.0e-10, atol = IS_SP ? 1.0e-4 : 1.0e-10)
             end
         end
     end

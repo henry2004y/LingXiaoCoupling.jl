@@ -413,8 +413,8 @@ end
 # ------------------------------------------------------------------------------
 
 @inline function _multifluid_EM_cell(
-        u0, u1, i::Int, j::Int, k::Int, t_frac::Float64, has_snap::Bool, ::Type{Eq},
-    ) where {Eq <: MultiFluidEMEq}
+        u0, u1, i::Int, j::Int, k::Int, t_frac::T, has_snap::Bool, ::Type{Eq},
+    ) where {T <: AbstractFloat, Eq <: MultiFluidEMEq}
     return (
         _mhd_val(u0, u1, i, j, k, iBx(Eq), t_frac, has_snap),
         _mhd_val(u0, u1, i, j, k, iBy(Eq), t_frac, has_snap),
@@ -426,46 +426,46 @@ end
 end
 
 @inline function _multifluid_species_prim(
-        u0, u1, i::Int, j::Int, k::Int, f::Int, t_frac::Float64, has_snap::Bool,
+        u0, u1, i::Int, j::Int, k::Int, f::Int, t_frac::T, has_snap::Bool,
         ::Type{FiveMomentEq{NF}},
-    ) where {NF}
+    ) where {T <: AbstractFloat, NF}
     Eq = FiveMomentEq{NF}
-    rho = max(1.0e-30, _mhd_val(u0, u1, i, j, k, iFluidRho(Eq, f), t_frac, has_snap))
+    rho = max(T(1.0e-30), _mhd_val(u0, u1, i, j, k, iFluidRho(Eq, f), t_frac, has_snap))
     inv_r = inv(rho)
     ux = _mhd_val(u0, u1, i, j, k, iFluidMx(Eq, f), t_frac, has_snap) * inv_r
     uy = _mhd_val(u0, u1, i, j, k, iFluidMy(Eq, f), t_frac, has_snap) * inv_r
     uz = _mhd_val(u0, u1, i, j, k, iFluidMz(Eq, f), t_frac, has_snap) * inv_r
-    p = max(0.0, _mhd_val(u0, u1, i, j, k, iFluidP(Eq, f), t_frac, has_snap))
+    p = max(zero(T), _mhd_val(u0, u1, i, j, k, iFluidP(Eq, f), t_frac, has_snap))
     return (rho, ux, uy, uz, p, p, p)
 end
 
 @inline function _multifluid_species_prim(
-        u0, u1, i::Int, j::Int, k::Int, f::Int, t_frac::Float64, has_snap::Bool,
+        u0, u1, i::Int, j::Int, k::Int, f::Int, t_frac::T, has_snap::Bool,
         ::Type{SixMomentEq{NF}},
-    ) where {NF}
+    ) where {T <: AbstractFloat, NF}
     Eq = SixMomentEq{NF}
-    rho = max(1.0e-30, _mhd_val(u0, u1, i, j, k, iFluidRho(Eq, f), t_frac, has_snap))
+    rho = max(T(1.0e-30), _mhd_val(u0, u1, i, j, k, iFluidRho(Eq, f), t_frac, has_snap))
     inv_r = inv(rho)
     ux = _mhd_val(u0, u1, i, j, k, iFluidMx(Eq, f), t_frac, has_snap) * inv_r
     uy = _mhd_val(u0, u1, i, j, k, iFluidMy(Eq, f), t_frac, has_snap) * inv_r
     uz = _mhd_val(u0, u1, i, j, k, iFluidMz(Eq, f), t_frac, has_snap) * inv_r
-    p = max(0.0, _mhd_val(u0, u1, i, j, k, iFluidP(Eq, f), t_frac, has_snap))
+    p = max(zero(T), _mhd_val(u0, u1, i, j, k, iFluidP(Eq, f), t_frac, has_snap))
     return (rho, ux, uy, uz, p, p, p)
 end
 
 @inline function _multifluid_species_prim(
-        u0, u1, i::Int, j::Int, k::Int, f::Int, t_frac::Float64, has_snap::Bool,
+        u0, u1, i::Int, j::Int, k::Int, f::Int, t_frac::T, has_snap::Bool,
         ::Type{TenMomentEq{NF}},
-    ) where {NF}
+    ) where {T <: AbstractFloat, NF}
     Eq = TenMomentEq{NF}
-    rho = max(1.0e-30, _mhd_val(u0, u1, i, j, k, iFluidRho(Eq, f), t_frac, has_snap))
+    rho = max(T(1.0e-30), _mhd_val(u0, u1, i, j, k, iFluidRho(Eq, f), t_frac, has_snap))
     inv_r = inv(rho)
     ux = _mhd_val(u0, u1, i, j, k, iFluidMx(Eq, f), t_frac, has_snap) * inv_r
     uy = _mhd_val(u0, u1, i, j, k, iFluidMy(Eq, f), t_frac, has_snap) * inv_r
     uz = _mhd_val(u0, u1, i, j, k, iFluidMz(Eq, f), t_frac, has_snap) * inv_r
-    pxx = max(0.0, _mhd_val(u0, u1, i, j, k, iFluidPxx(Eq, f), t_frac, has_snap))
-    pyy = max(0.0, _mhd_val(u0, u1, i, j, k, iFluidPyy(Eq, f), t_frac, has_snap))
-    pzz = max(0.0, _mhd_val(u0, u1, i, j, k, iFluidPzz(Eq, f), t_frac, has_snap))
+    pxx = max(zero(T), _mhd_val(u0, u1, i, j, k, iFluidPxx(Eq, f), t_frac, has_snap))
+    pyy = max(zero(T), _mhd_val(u0, u1, i, j, k, iFluidPyy(Eq, f), t_frac, has_snap))
+    pzz = max(zero(T), _mhd_val(u0, u1, i, j, k, iFluidPzz(Eq, f), t_frac, has_snap))
     return (rho, ux, uy, uz, pxx, pyy, pzz)
 end
 
@@ -1229,68 +1229,71 @@ end
 
 @inline function _write_multifluid_species!(
         u_arr, i::Int, j::Int, k::Int, f::Int,
-        rho::Float64, mx::Float64, my::Float64, mz::Float64,
-        pxx::Float64, pyy::Float64, pzz::Float64,
-        pxy::Float64, pxz::Float64, pyz::Float64,
-        p_par::Float64, eff_alpha::Float64, ::Type{FiveMomentEq{NF}},
-    ) where {NF}
+        rho::T, mx::T, my::T, mz::T,
+        pxx::T, pyy::T, pzz::T,
+        pxy::T, pxz::T, pyz::T,
+        p_par::T, eff_alpha::T, ::Type{FiveMomentEq{NF}},
+    ) where {T <: AbstractFloat, NF}
     Eq = FiveMomentEq{NF}
     _ = pxy, pxz, pyz, p_par
-    om = 1.0 - eff_alpha
-    p_iso = max(1.0e-12, (pxx + pyy + pzz) / 3.0)
+    om = one(T) - eff_alpha
+    pmin = T(1.0e-12)
+    p_iso = max(pmin, (pxx + pyy + pzz) / T(3))
     @inbounds begin
-        u_arr[i, j, k, iFluidRho(Eq, f)] = om * u_arr[i, j, k, iFluidRho(Eq, f)] + eff_alpha * rho
-        u_arr[i, j, k, iFluidMx(Eq, f)] = om * u_arr[i, j, k, iFluidMx(Eq, f)] + eff_alpha * mx
-        u_arr[i, j, k, iFluidMy(Eq, f)] = om * u_arr[i, j, k, iFluidMy(Eq, f)] + eff_alpha * my
-        u_arr[i, j, k, iFluidMz(Eq, f)] = om * u_arr[i, j, k, iFluidMz(Eq, f)] + eff_alpha * mz
-        u_arr[i, j, k, iFluidP(Eq, f)] = om * u_arr[i, j, k, iFluidP(Eq, f)] + eff_alpha * p_iso
+        u_arr[i, j, k, iFluidRho(Eq, f)] = om * T(u_arr[i, j, k, iFluidRho(Eq, f)]) + eff_alpha * rho
+        u_arr[i, j, k, iFluidMx(Eq, f)] = om * T(u_arr[i, j, k, iFluidMx(Eq, f)]) + eff_alpha * mx
+        u_arr[i, j, k, iFluidMy(Eq, f)] = om * T(u_arr[i, j, k, iFluidMy(Eq, f)]) + eff_alpha * my
+        u_arr[i, j, k, iFluidMz(Eq, f)] = om * T(u_arr[i, j, k, iFluidMz(Eq, f)]) + eff_alpha * mz
+        u_arr[i, j, k, iFluidP(Eq, f)] = om * T(u_arr[i, j, k, iFluidP(Eq, f)]) + eff_alpha * p_iso
     end
     return nothing
 end
 
 @inline function _write_multifluid_species!(
         u_arr, i::Int, j::Int, k::Int, f::Int,
-        rho::Float64, mx::Float64, my::Float64, mz::Float64,
-        pxx::Float64, pyy::Float64, pzz::Float64,
-        pxy::Float64, pxz::Float64, pyz::Float64,
-        p_par::Float64, eff_alpha::Float64, ::Type{SixMomentEq{NF}},
-    ) where {NF}
+        rho::T, mx::T, my::T, mz::T,
+        pxx::T, pyy::T, pzz::T,
+        pxy::T, pxz::T, pyz::T,
+        p_par::T, eff_alpha::T, ::Type{SixMomentEq{NF}},
+    ) where {T <: AbstractFloat, NF}
     Eq = SixMomentEq{NF}
     _ = pxy, pxz, pyz
-    om = 1.0 - eff_alpha
-    p_iso = max(1.0e-12, (pxx + pyy + pzz) / 3.0)
+    om = one(T) - eff_alpha
+    pmin = T(1.0e-12)
+    p_iso = max(pmin, (pxx + pyy + pzz) / T(3))
     @inbounds begin
-        u_arr[i, j, k, iFluidRho(Eq, f)] = om * u_arr[i, j, k, iFluidRho(Eq, f)] + eff_alpha * rho
-        u_arr[i, j, k, iFluidMx(Eq, f)] = om * u_arr[i, j, k, iFluidMx(Eq, f)] + eff_alpha * mx
-        u_arr[i, j, k, iFluidMy(Eq, f)] = om * u_arr[i, j, k, iFluidMy(Eq, f)] + eff_alpha * my
-        u_arr[i, j, k, iFluidMz(Eq, f)] = om * u_arr[i, j, k, iFluidMz(Eq, f)] + eff_alpha * mz
-        u_arr[i, j, k, iFluidP(Eq, f)] = om * u_arr[i, j, k, iFluidP(Eq, f)] + eff_alpha * p_iso
-        u_arr[i, j, k, iFluidPpar(Eq, f)] = om * u_arr[i, j, k, iFluidPpar(Eq, f)] + eff_alpha * max(1.0e-12, p_par)
+        u_arr[i, j, k, iFluidRho(Eq, f)] = om * T(u_arr[i, j, k, iFluidRho(Eq, f)]) + eff_alpha * rho
+        u_arr[i, j, k, iFluidMx(Eq, f)] = om * T(u_arr[i, j, k, iFluidMx(Eq, f)]) + eff_alpha * mx
+        u_arr[i, j, k, iFluidMy(Eq, f)] = om * T(u_arr[i, j, k, iFluidMy(Eq, f)]) + eff_alpha * my
+        u_arr[i, j, k, iFluidMz(Eq, f)] = om * T(u_arr[i, j, k, iFluidMz(Eq, f)]) + eff_alpha * mz
+        u_arr[i, j, k, iFluidP(Eq, f)] = om * T(u_arr[i, j, k, iFluidP(Eq, f)]) + eff_alpha * p_iso
+        u_arr[i, j, k, iFluidPpar(Eq, f)] = om * T(u_arr[i, j, k, iFluidPpar(Eq, f)]) + eff_alpha * max(pmin, p_par)
     end
     return nothing
 end
 
 @inline function _write_multifluid_species!(
         u_arr, i::Int, j::Int, k::Int, f::Int,
-        rho::Float64, mx::Float64, my::Float64, mz::Float64,
-        pxx::Float64, pyy::Float64, pzz::Float64,
-        pxy::Float64, pxz::Float64, pyz::Float64,
-        p_par::Float64, eff_alpha::Float64, ::Type{TenMomentEq{NF}},
-    ) where {NF}
+        rho::T, mx::T, my::T, mz::T,
+        pxx::T, pyy::T, pzz::T,
+        pxy::T, pxz::T, pyz::T,
+        p_par::T, eff_alpha::T, ::Type{TenMomentEq{NF}},
+    ) where {T <: AbstractFloat, NF}
     Eq = TenMomentEq{NF}
     _ = p_par
-    om = 1.0 - eff_alpha
+    om = one(T) - eff_alpha
+    pmin = T(1.0e-12)
     @inbounds begin
-        u_arr[i, j, k, iFluidRho(Eq, f)] = om * u_arr[i, j, k, iFluidRho(Eq, f)] + eff_alpha * rho
-        u_arr[i, j, k, iFluidMx(Eq, f)] = om * u_arr[i, j, k, iFluidMx(Eq, f)] + eff_alpha * mx
-        u_arr[i, j, k, iFluidMy(Eq, f)] = om * u_arr[i, j, k, iFluidMy(Eq, f)] + eff_alpha * my
-        u_arr[i, j, k, iFluidMz(Eq, f)] = om * u_arr[i, j, k, iFluidMz(Eq, f)] + eff_alpha * mz
-        u_arr[i, j, k, iFluidPxx(Eq, f)] = om * u_arr[i, j, k, iFluidPxx(Eq, f)] + eff_alpha * max(1.0e-12, pxx)
-        u_arr[i, j, k, iFluidPxy(Eq, f)] = om * u_arr[i, j, k, iFluidPxy(Eq, f)] + eff_alpha * pxy
-        u_arr[i, j, k, iFluidPxz(Eq, f)] = om * u_arr[i, j, k, iFluidPxz(Eq, f)] + eff_alpha * pxz
-        u_arr[i, j, k, iFluidPyy(Eq, f)] = om * u_arr[i, j, k, iFluidPyy(Eq, f)] + eff_alpha * max(1.0e-12, pyy)
-        u_arr[i, j, k, iFluidPyz(Eq, f)] = om * u_arr[i, j, k, iFluidPyz(Eq, f)] + eff_alpha * pyz
-        u_arr[i, j, k, iFluidPzz(Eq, f)] = om * u_arr[i, j, k, iFluidPzz(Eq, f)] + eff_alpha * max(1.0e-12, pzz)
+        u_arr[i, j, k, iFluidRho(Eq, f)] = om * T(u_arr[i, j, k, iFluidRho(Eq, f)]) + eff_alpha * rho
+        u_arr[i, j, k, iFluidMx(Eq, f)] = om * T(u_arr[i, j, k, iFluidMx(Eq, f)]) + eff_alpha * mx
+        u_arr[i, j, k, iFluidMy(Eq, f)] = om * T(u_arr[i, j, k, iFluidMy(Eq, f)]) + eff_alpha * my
+        u_arr[i, j, k, iFluidMz(Eq, f)] = om * T(u_arr[i, j, k, iFluidMz(Eq, f)]) + eff_alpha * mz
+        u_arr[i, j, k, iFluidPxx(Eq, f)] = om * T(u_arr[i, j, k, iFluidPxx(Eq, f)]) + eff_alpha * max(pmin, pxx)
+        u_arr[i, j, k, iFluidPxy(Eq, f)] = om * T(u_arr[i, j, k, iFluidPxy(Eq, f)]) + eff_alpha * pxy
+        u_arr[i, j, k, iFluidPxz(Eq, f)] = om * T(u_arr[i, j, k, iFluidPxz(Eq, f)]) + eff_alpha * pxz
+        u_arr[i, j, k, iFluidPyy(Eq, f)] = om * T(u_arr[i, j, k, iFluidPyy(Eq, f)]) + eff_alpha * max(pmin, pyy)
+        u_arr[i, j, k, iFluidPyz(Eq, f)] = om * T(u_arr[i, j, k, iFluidPyz(Eq, f)]) + eff_alpha * pyz
+        u_arr[i, j, k, iFluidPzz(Eq, f)] = om * T(u_arr[i, j, k, iFluidPzz(Eq, f)]) + eff_alpha * max(pmin, pzz)
     end
     return nothing
 end

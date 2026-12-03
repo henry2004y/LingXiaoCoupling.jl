@@ -201,7 +201,7 @@ function CoupledMhdBoltzXSimulation(
         v_bounds::Union{Tuple{Real, Real}, NTuple{3, Tuple{Real, Real}}} = ((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
         P::Int = 3,
         Pv::Int = 4,
-        FT::Type{<:AbstractFloat} = Float64,
+        FT::Type{<:AbstractFloat} = AMReX.AMREX_REAL_TYPE,
         qm::Real = 1.0,
         Bx0::Union{Nothing, Real} = nothing,
         di_scale::Real = 1.0,

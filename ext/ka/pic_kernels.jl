@@ -8,23 +8,23 @@
         cs_entries,
         b0_entries,
         b0_tab_entries,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::P,
         ::Type{Eq},
-        s_B::Float64,
-        s_P::Float64,
-        te_ti::Float64,
-        t_frac::Float64,
+        s_B::FT,
+        s_P::FT,
+        te_ti::FT,
+        t_frac::FT,
         has_snap::Bool,
         has_fb0::Bool,
         use_tab_b0::Bool,
         has_pb0::Bool,
         use_pe_eq::Bool,
         overwrite_all::Bool,
-        sponge_rate::Float64,
+        sponge_rate::FT,
         max_nz::Int,
-    ) where {Eq, P}
+    ) where {Eq, P, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(cb_entries, I, J, K_fab, max_nz)
     e_cb = cb_entries[fab_idx]
@@ -44,9 +44,11 @@
         b0_arr = b0_entries[fab_idx].arr
         b0_tab_arr = b0_tab_entries[fab_idx].arr
 
+        z0 = zero(FT)
+        o1 = one(FT)
         @inbounds st = cs_arr[i, j, k, 1]
         if overwrite_all || !Bit.is_kinetic_active(st)
-            use_sponge = !overwrite_all && sponge_rate > 0.0
+            use_sponge = !overwrite_all && sponge_rate > z0
             is_buf = Bit.is_kinetic_buffer(st)
 
             b0f = _eval_fluid_b0_dev(
@@ -56,17 +58,17 @@
             by1 = _mhd_val(u0_arr, u1_arr, i, j, k, iBy(Eq), t_frac, has_snap) + b0f[2]
             bz1 = _mhd_val(u0_arr, u1_arr, i, j, k, iBz(Eq), t_frac, has_snap) + b0f[3]
             @inbounds begin
-                b0p1 = has_pb0 ? b0_arr[i, j, k, 1] : 0.0
-                b0p2 = has_pb0 ? b0_arr[i, j, k, 2] : 0.0
-                b0p3 = has_pb0 ? b0_arr[i, j, k, 3] : 0.0
+                b0p1 = has_pb0 ? FT(b0_arr[i, j, k, 1]) : z0
+                b0p2 = has_pb0 ? FT(b0_arr[i, j, k, 2]) : z0
+                b0p3 = has_pb0 ? FT(b0_arr[i, j, k, 3]) : z0
                 tb1 = bx1 * s_B - b0p1
                 tb2 = by1 * s_B - b0p2
                 tb3 = bz1 * s_B - b0p3
                 if use_sponge && is_buf
-                    om = 1.0 - sponge_rate
-                    dst_B[i, j, k, 1] = om * dst_B[i, j, k, 1] + sponge_rate * tb1
-                    dst_B[i, j, k, 2] = om * dst_B[i, j, k, 2] + sponge_rate * tb2
-                    dst_B[i, j, k, 3] = om * dst_B[i, j, k, 3] + sponge_rate * tb3
+                    om = o1 - sponge_rate
+                    dst_B[i, j, k, 1] = om * FT(dst_B[i, j, k, 1]) + sponge_rate * tb1
+                    dst_B[i, j, k, 2] = om * FT(dst_B[i, j, k, 2]) + sponge_rate * tb2
+                    dst_B[i, j, k, 3] = om * FT(dst_B[i, j, k, 3]) + sponge_rate * tb3
                 else
                     dst_B[i, j, k, 1] = tb1
                     dst_B[i, j, k, 2] = tb2
@@ -79,7 +81,7 @@
                 )
                 tpe = _mhd_pe_value(p, pe, Eq, te_ti) * s_P
                 @inbounds if use_sponge && is_buf
-                    dst_Pe[i, j, k, 1] = (1.0 - sponge_rate) * dst_Pe[i, j, k, 1] + sponge_rate * tpe
+                    dst_Pe[i, j, k, 1] = (o1 - sponge_rate) * FT(dst_Pe[i, j, k, 1]) + sponge_rate * tpe
                 else
                     dst_Pe[i, j, k, 1] = tpe
                 end
@@ -118,16 +120,16 @@ function _gpu_copy_fluid_B_Pe_to_hybrid!(
     has_fb0, use_tab_b0, phys_dev, d_b0tab = _device_b0_args(fluid, lev, b0_mf)
     _ = has_fluid_b0
     backend = KA.get_backend(d_cb.entries)
-    plo = AMReX.prob_lo(fluid.grid, lev)
-    dx = AMReX.cell_size(fluid.grid, lev)
+    plo = _FT.(AMReX.prob_lo(fluid.grid, lev))
+    dx = _FT.(AMReX.cell_size(fluid.grid, lev))
     _with_ext_stream() do
         _launch_batched!(
             _copy_fluid_B_Pe_hybrid_kernel!, backend, d_cb,
             d_cb.entries, d_cpe.entries, d_u1.entries, d_u0.entries,
             d_cs.entries, d_b0.entries, d_b0tab.entries,
-            plo, dx, phys_dev, Eq, s_B, s_P, te_ti, t_frac,
+            plo, dx, phys_dev, Eq, _FT(s_B), _FT(s_P), _FT(te_ti), _FT(t_frac),
             has_snap, has_fb0, use_tab_b0, has_pic_b0, use_pe_eq, overwrite_all,
-            sponge_rate,
+            _FT(sponge_rate),
         )
     end
     return nothing
@@ -140,19 +142,19 @@ end
         u1_entries,
         u0_entries,
         ::Type{Eq},
-        s_rho::Float64,
-        s_v::Float64,
-        s_P::Float64,
-        te_ti::Float64,
-        t_frac::Float64,
+        s_rho::FT,
+        s_v::FT,
+        s_P::FT,
+        te_ti::FT,
+        t_frac::FT,
         has_snap::Bool,
         has_poly_pe::Bool,
-        p0_e::Float64,
-        inv_rho0_e::Float64,
-        gamma_e::Float64,
-        te_e::Float64,
+        p0_e::FT,
+        inv_rho0_e::FT,
+        gamma_e::FT,
+        te_e::FT,
         max_nz::Int,
-    ) where {Eq}
+    ) where {Eq, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(r_entries, I, J, K_fab, max_nz)
     e_r = r_entries[fab_idx]
@@ -170,17 +172,18 @@ end
         u1_arr = u1_entries[fab_idx].arr
         u0_arr = u0_entries[fab_idx].arr
 
+        z0 = zero(FT)
         rho, ux, uy, uz, _, _, _, p, _ = _mhd_bulk_state(
             u0_arr, u1_arr, i, j, k, t_frac, has_snap, Eq,
         )
-        rho_p = max(1.0e-30, rho * s_rho)
+        rho_p = max(FT(1.0e-30), rho * s_rho)
         pi_p = if has_poly_pe
             pe_p = polytropic_closure(rho_p, p0_e, inv_rho0_e, gamma_e, te_e)
-            max(0.0, p * s_P - pe_p)
+            max(z0, p * s_P - pe_p)
         else
             _mhd_pi_value(p, Eq, te_ti) * s_P
         end
-        vth = sqrt(max(0.0, pi_p / rho_p))
+        vth = sqrt(max(z0, pi_p / rho_p))
         @inbounds begin
             r_arr[i, j, k, 1] = rho_p
             u_arr[i, j, k, 1] = ux * s_v
@@ -204,16 +207,16 @@ function _gpu_fill_hybrid_seed_arrays!(
     )::Nothing where {Eq}
     nlev = n_levels(pic.grid)
     has_snap = snapshot.valid && cfg.time_interp_mhd && length(snapshot.state_t0) == nlev
-    s_rho = bridge.s_rho
-    s_v = bridge.s_v
-    s_P = bridge.s_P
-    te_ti = cfg.Te_Ti_ratio
+    s_rho = _FT(bridge.s_rho)
+    s_v = _FT(bridge.s_v)
+    s_P = _FT(bridge.s_P)
+    te_ti = _FT(cfg.Te_Ti_ratio)
     scfg = pic.solver_cfg
     has_poly_pe = !scfg.use_electron_pressure_eq && scfg.electron_temperature > 0.0 && !use_pe(Eq)
-    p0_e = scfg.electron_density0 * scfg.electron_temperature
-    inv_rho0_e = scfg.electron_density0 > 0.0 ? inv(scfg.electron_density0) : 0.0
-    gamma_e = Float64(scfg.electron_gamma)
-    te_e = Float64(scfg.electron_temperature)
+    p0_e = _FT(scfg.electron_density0 * scfg.electron_temperature)
+    inv_rho0_e = _FT(scfg.electron_density0 > 0.0 ? inv(scfg.electron_density0) : 0.0)
+    gamma_e = _FT(scfg.electron_gamma)
+    te_e = _FT(scfg.electron_temperature)
 
     _with_ext_stream() do
         for lev in 0:(nlev - 1)
@@ -229,7 +232,7 @@ function _gpu_fill_hybrid_seed_arrays!(
             _launch_batched!(
                 _fill_hybrid_seed_kernel!, backend, d_r,
                 d_r.entries, d_u.entries, d_uth.entries, d_u1.entries, d_u0.entries,
-                Eq, s_rho, s_v, s_P, te_ti, t_frac, has_snap, has_poly_pe,
+                Eq, s_rho, s_v, s_P, te_ti, _FT(t_frac), has_snap, has_poly_pe,
                 p0_e, inv_rho0_e, gamma_e, te_e,
             )
         end
@@ -243,16 +246,16 @@ end
         u0_entries,
         cs_entries,
         ::Type{Eq},
-        s_rho::Float64,
-        s_v::Float64,
-        s_P::Float64,
-        te_ti::Float64,
-        t_frac::Float64,
+        s_rho::FT,
+        s_v::FT,
+        s_P::FT,
+        te_ti::FT,
+        t_frac::FT,
         has_snap::Bool,
         is_f2d::Bool,
         k_lo::Int,
         max_nz::Int,
-    ) where {Eq}
+    ) where {Eq, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(m_entries, I, J, K_fab, max_nz)
     e_m = m_entries[fab_idx]
@@ -289,12 +292,14 @@ end
             end
         end
         if !any_active
-            rho_s = 0.0
-            mx_s = 0.0
-            my_s = 0.0
-            mz_s = 0.0
-            p_s = 0.0
-            cnt = 0.0
+            z0 = zero(FT)
+            o1 = one(FT)
+            rho_s = z0
+            mx_s = z0
+            my_s = z0
+            mz_s = z0
+            p_s = z0
+            cnt = z0
             for dk in k_lo:0, dj in -1:0, di in -1:0
                 ic = clamp(i + di, ix_lo, ix_hi)
                 jc = clamp(j + dj, iy_lo, iy_hi)
@@ -309,7 +314,7 @@ end
                 my_s += rho_p * uy * s_v
                 mz_s += rho_p * uz * s_v
                 p_s += pi_p
-                cnt += 1.0
+                cnt += o1
             end
             inv_c = inv(cnt)
             p_avg = p_s * inv_c
@@ -321,9 +326,9 @@ end
                 arr_m[i, j, k, iPxx_] = p_avg
                 arr_m[i, j, k, iPyy_] = p_avg
                 arr_m[i, j, k, iPzz_] = p_avg
-                arr_m[i, j, k, iPxy_] = 0.0
-                arr_m[i, j, k, iPxz_] = 0.0
-                arr_m[i, j, k, iPyz_] = 0.0
+                arr_m[i, j, k, iPxy_] = z0
+                arr_m[i, j, k, iPxz_] = z0
+                arr_m[i, j, k, iPyz_] = z0
             end
         end
     end
@@ -359,8 +364,8 @@ function _gpu_pin_hybrid_exterior_moments!(
         _launch_batched!(
             _pin_hybrid_exterior_moments_kernel!, backend, d_m,
             d_m.entries, d_u1.entries, d_u0.entries, d_cs.entries,
-            Eq, bridge.s_rho, bridge.s_v, bridge.s_P, cfg.Te_Ti_ratio,
-            t_frac, has_snap, is_f2d, k_lo,
+            Eq, _FT(bridge.s_rho), _FT(bridge.s_v), _FT(bridge.s_P), _FT(cfg.Te_Ti_ratio),
+            _FT(t_frac), has_snap, is_f2d, k_lo,
         )
         AMReX.fill_boundary!(mom_mf, geom)
     end
@@ -373,20 +378,20 @@ end
         u0_entries,
         cs_entries,
         b0_tab_entries,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::P,
         ::Type{Eq},
-        s_v::Float64,
-        s_B::Float64,
-        t_frac::Float64,
+        s_v::FT,
+        s_B::FT,
+        t_frac::FT,
         has_snap::Bool,
         has_fb0::Bool,
         use_tab_b0::Bool,
         is_f2d::Bool,
         k_lo::Int,
         max_nz::Int,
-    ) where {Eq, P}
+    ) where {Eq, P, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(e_entries, I, J, K_fab, max_nz)
     e_e = e_entries[fab_idx]
@@ -424,13 +429,15 @@ end
             end
         end
         if !any_active
-            ux_s = 0.0
-            uy_s = 0.0
-            uz_s = 0.0
-            bx_s = 0.0
-            by_s = 0.0
-            bz_s = 0.0
-            cnt = 0.0
+            z0 = zero(FT)
+            o1 = one(FT)
+            ux_s = z0
+            uy_s = z0
+            uz_s = z0
+            bx_s = z0
+            by_s = z0
+            bz_s = z0
+            cnt = z0
             for dk in k_lo:0, dj in -1:0, di in -1:0
                 ic = clamp(i + di, ix_lo, ix_hi)
                 jc = clamp(j + dj, iy_lo, iy_hi)
@@ -447,7 +454,7 @@ end
                 bx_s += bx1 + b0f[1]
                 by_s += by1 + b0f[2]
                 bz_s += bz1 + b0f[3]
-                cnt += 1.0
+                cnt += o1
             end
             inv_c = inv(cnt)
             ux_p = (ux_s * inv_c) * s_v
@@ -480,8 +487,8 @@ function _gpu_pin_hybrid_stage_E!(
     src_u1 = fluid.state_new[lev + 1]
     src_u0 = has_snap ? snapshot.state_t0[lev + 1] : src_u1
     cs = pgrid.cell_status[lev + 1]
-    plo = AMReX.prob_lo(fluid.grid, lev)
-    dx = AMReX.cell_size(fluid.grid, lev)
+    plo = _FT.(AMReX.prob_lo(fluid.grid, lev))
+    dx = _FT.(AMReX.cell_size(fluid.grid, lev))
     is_f2d = pgrid.is_fake_2d
     k_lo = is_f2d ? 0 : -1
 
@@ -498,8 +505,8 @@ function _gpu_pin_hybrid_stage_E!(
         _launch_batched!(
             _pin_hybrid_stage_E_kernel!, backend, d_e,
             d_e.entries, d_u1.entries, d_u0.entries, d_cs.entries, d_b0tab.entries,
-            plo, dx, phys_dev, Eq, bridge.s_v, bridge.s_B,
-            t_frac, has_snap, has_fb0, use_tab_b0, is_f2d, k_lo,
+            plo, dx, phys_dev, Eq, _FT(bridge.s_v), _FT(bridge.s_B),
+            _FT(t_frac), has_snap, has_fb0, use_tab_b0, is_f2d, k_lo,
         )
         AMReX.fill_boundary!(node_E_mf, geom)
     end
@@ -515,25 +522,25 @@ end
         b0_entries,
         w_entries,
         b0_tab_entries,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::P,
         ::Type{Eq},
         k_hi::Int,
-        avg_w::Float64,
+        avg_w::FT,
         use_pe_eq::Bool,
-        te::Float64,
-        p0_e::Float64,
-        inv_rho0_e::Float64,
-        gamma_e::Float64,
-        alpha::Float64,
-        bridge::UnitBridge,
+        te::FT,
+        p0_e::FT,
+        inv_rho0_e::FT,
+        gamma_e::FT,
+        alpha::FT,
+        bridge::_GpuBridge{FT},
         has_fb0::Bool,
         use_tab_b0::Bool,
         has_pb0::Bool,
         has_blend::Bool,
         max_nz::Int,
-    ) where {Eq, P}
+    ) where {Eq, P, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(u_entries, I, J, K_fab, max_nz)
     e_u = u_entries[fab_idx]
@@ -554,40 +561,43 @@ end
         w_arr = w_entries[fab_idx].arr
         b0_tab_arr = b0_tab_entries[fab_idx].arr
 
+        z0 = zero(FT)
+        inv3 = inv(FT(3))
+        two = FT(2)
         @inbounds st = cs_arr[i, j, k, 1]
         if Bit.is_true_leaf(st) && Bit.is_kinetic_active(st)
             rho_p, mx_p, my_p, mz_p, pxx_p, pyy_p, pzz_p, pxy_p, pxz_p, pyz_p =
                 _pic_cell_moments_single(pic_m, i, j, k, k_hi, avg_w)
-            if rho_p > 1.0e-12
-                @inbounds pe_p = use_pe_eq ? pe_arr[i, j, k, 1] :
+            if rho_p > FT(1.0e-12)
+                @inbounds pe_p = use_pe_eq ? FT(pe_arr[i, j, k, 1]) :
                     polytropic_closure(rho_p, p0_e, inv_rho0_e, gamma_e, te)
-                p_ion_p = (pxx_p + pyy_p + pzz_p) / 3.0
+                p_ion_p = (pxx_p + pyy_p + pzz_p) * inv3
                 @inbounds begin
-                    b0p1 = has_pb0 ? b0_arr[i, j, k, 1] : 0.0
-                    b0p2 = has_pb0 ? b0_arr[i, j, k, 2] : 0.0
-                    b0p3 = has_pb0 ? b0_arr[i, j, k, 3] : 0.0
-                    bx_tot_p = pic_b[i, j, k, 1] + b0p1
-                    by_tot_p = pic_b[i, j, k, 2] + b0p2
-                    bz_tot_p = pic_b[i, j, k, 3] + b0p3
+                    b0p1 = has_pb0 ? FT(b0_arr[i, j, k, 1]) : z0
+                    b0p2 = has_pb0 ? FT(b0_arr[i, j, k, 2]) : z0
+                    b0p3 = has_pb0 ? FT(b0_arr[i, j, k, 3]) : z0
+                    bx_tot_p = FT(pic_b[i, j, k, 1]) + b0p1
+                    by_tot_p = FT(pic_b[i, j, k, 2]) + b0p2
+                    bz_tot_p = FT(pic_b[i, j, k, 3]) + b0p3
                 end
                 p_par_p = p_ion_p
                 if use_aniso(Eq)
                     b2 = bx_tot_p * bx_tot_p + by_tot_p * by_tot_p + bz_tot_p * bz_tot_p
-                    if b2 > 1.0e-24
+                    if b2 > FT(1.0e-24)
                         inv_b2 = inv(b2)
                         p_par_p = (
                             bx_tot_p * bx_tot_p * pxx_p +
                                 by_tot_p * by_tot_p * pyy_p +
                                 bz_tot_p * bz_tot_p * pzz_p +
-                                2.0 * (bx_tot_p * by_tot_p * pxy_p + bx_tot_p * bz_tot_p * pxz_p + by_tot_p * bz_tot_p * pyz_p)
+                                two * (bx_tot_p * by_tot_p * pxy_p + bx_tot_p * bz_tot_p * pxz_p + by_tot_p * bz_tot_p * pyz_p)
                         ) * inv_b2
                     end
                 end
                 b0f = _eval_fluid_b0_dev(
                     has_fb0, use_tab_b0, phys_dev, b0_tab_arr, plo, dx, i, j, k,
                 )
-                @inbounds eff_alpha = has_blend ? alpha * w_arr[i, j, k, 1] : alpha
-                if eff_alpha > 0.0
+                @inbounds eff_alpha = has_blend ? alpha * FT(w_arr[i, j, k, 1]) : alpha
+                if eff_alpha > z0
                     inv_m = bridge.inv_rho * bridge.inv_v
                     _write_fluid_feedback_cell!(
                         u_arr, i, j, k,
@@ -617,25 +627,25 @@ end
         b0_entries,
         w_entries,
         b0_tab_entries,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::P,
         ::Type{Eq},
         k_hi::Int,
-        avg_w::Float64,
+        avg_w::FT,
         use_pe_eq::Bool,
-        te::Float64,
-        p0_e::Float64,
-        inv_rho0_e::Float64,
-        gamma_e::Float64,
-        alpha::Float64,
-        bridge::UnitBridge,
+        te::FT,
+        p0_e::FT,
+        inv_rho0_e::FT,
+        gamma_e::FT,
+        alpha::FT,
+        bridge::_GpuBridge{FT},
         has_fb0::Bool,
         use_tab_b0::Bool,
         has_pb0::Bool,
         has_blend::Bool,
         max_nz::Int,
-    ) where {NS, AM, Eq, P}
+    ) where {NS, AM, Eq, P, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(u_entries, I, J, K_fab, max_nz)
     e_u = u_entries[fab_idx]
@@ -655,24 +665,27 @@ end
         w_arr = w_entries[fab_idx].arr
         b0_tab_arr = b0_tab_entries[fab_idx].arr
 
+        z0 = zero(FT)
+        inv3 = inv(FT(3))
+        two = FT(2)
         @inbounds st = cs_arr[i, j, k, 1]
         if Bit.is_true_leaf(st) && Bit.is_kinetic_active(st)
-            rho_t = 0.0
-            mx_t = 0.0
-            my_t = 0.0
-            mz_t = 0.0
-            sxx = 0.0
-            syy = 0.0
-            szz = 0.0
-            sxy = 0.0
-            sxz = 0.0
-            syz = 0.0
+            rho_t = z0
+            mx_t = z0
+            my_t = z0
+            mz_t = z0
+            sxx = z0
+            syy = z0
+            szz = z0
+            sxy = z0
+            sxz = z0
+            syz = z0
             for s in 1:NS
                 sp_neutral[s] && continue
                 sp_m = sp_mom_entries[s][fab_idx].arr
                 rs, mxs, mys, mzs, pxxs, pyys, pzzs, pxys, pxzs, pyzs =
                     _pic_cell_moments_single(sp_m, i, j, k, k_hi, avg_w)
-                rs > 1.0e-20 || continue
+                rs > FT(1.0e-20) || continue
                 inv_rs = inv(rs)
                 rho_t += rs
                 mx_t += mxs
@@ -685,45 +698,45 @@ end
                 sxz += pxzs + mxs * mzs * inv_rs
                 syz += pyzs + mys * mzs * inv_rs
             end
-            if rho_t > 1.0e-12
+            if rho_t > FT(1.0e-12)
                 inv_rt = inv(rho_t)
-                pxx_p = max(0.0, sxx - mx_t * mx_t * inv_rt)
-                pyy_p = max(0.0, syy - my_t * my_t * inv_rt)
-                pzz_p = max(0.0, szz - mz_t * mz_t * inv_rt)
+                pxx_p = max(z0, sxx - mx_t * mx_t * inv_rt)
+                pyy_p = max(z0, syy - my_t * my_t * inv_rt)
+                pzz_p = max(z0, szz - mz_t * mz_t * inv_rt)
                 pxy_p = sxy - mx_t * my_t * inv_rt
                 pxz_p = sxz - mx_t * mz_t * inv_rt
                 pyz_p = syz - my_t * mz_t * inv_rt
 
-                @inbounds pe_p = use_pe_eq ? pe_arr[i, j, k, 1] :
+                @inbounds pe_p = use_pe_eq ? FT(pe_arr[i, j, k, 1]) :
                     polytropic_closure(rho_t, p0_e, inv_rho0_e, gamma_e, te)
-                p_ion_p = (pxx_p + pyy_p + pzz_p) / 3.0
+                p_ion_p = (pxx_p + pyy_p + pzz_p) * inv3
 
                 @inbounds begin
-                    b0p1 = has_pb0 ? b0_arr[i, j, k, 1] : 0.0
-                    b0p2 = has_pb0 ? b0_arr[i, j, k, 2] : 0.0
-                    b0p3 = has_pb0 ? b0_arr[i, j, k, 3] : 0.0
-                    bx_tot_p = pic_b[i, j, k, 1] + b0p1
-                    by_tot_p = pic_b[i, j, k, 2] + b0p2
-                    bz_tot_p = pic_b[i, j, k, 3] + b0p3
+                    b0p1 = has_pb0 ? FT(b0_arr[i, j, k, 1]) : z0
+                    b0p2 = has_pb0 ? FT(b0_arr[i, j, k, 2]) : z0
+                    b0p3 = has_pb0 ? FT(b0_arr[i, j, k, 3]) : z0
+                    bx_tot_p = FT(pic_b[i, j, k, 1]) + b0p1
+                    by_tot_p = FT(pic_b[i, j, k, 2]) + b0p2
+                    bz_tot_p = FT(pic_b[i, j, k, 3]) + b0p3
                 end
                 p_par_p = p_ion_p
                 if use_aniso(Eq)
                     b2 = bx_tot_p * bx_tot_p + by_tot_p * by_tot_p + bz_tot_p * bz_tot_p
-                    if b2 > 1.0e-24
+                    if b2 > FT(1.0e-24)
                         inv_b2 = inv(b2)
                         p_par_p = (
                             bx_tot_p * bx_tot_p * pxx_p +
                                 by_tot_p * by_tot_p * pyy_p +
                                 bz_tot_p * bz_tot_p * pzz_p +
-                                2.0 * (bx_tot_p * by_tot_p * pxy_p + bx_tot_p * bz_tot_p * pxz_p + by_tot_p * bz_tot_p * pyz_p)
+                                two * (bx_tot_p * by_tot_p * pxy_p + bx_tot_p * bz_tot_p * pxz_p + by_tot_p * bz_tot_p * pyz_p)
                         ) * inv_b2
                     end
                 end
                 b0f = _eval_fluid_b0_dev(
                     has_fb0, use_tab_b0, phys_dev, b0_tab_arr, plo, dx, i, j, k,
                 )
-                @inbounds eff_alpha = has_blend ? alpha * w_arr[i, j, k, 1] : alpha
-                if eff_alpha > 0.0
+                @inbounds eff_alpha = has_blend ? alpha * FT(w_arr[i, j, k, 1]) : alpha
+                if eff_alpha > z0
                     inv_m = bridge.inv_rho * bridge.inv_v
                     _write_fluid_feedback_cell!(
                         u_arr, i, j, k,
@@ -776,8 +789,9 @@ function _gpu_inject_hybrid_to_fluid!(
     has_fb0, use_tab_b0, phys_dev, d_b0tab = _device_b0_args(fluid, lev, cB)
     _ = has_fluid_b0
     backend = KA.get_backend(d_u.entries)
-    plo = AMReX.prob_lo(fluid.grid, lev)
-    dx = AMReX.cell_size(fluid.grid, lev)
+    plo = _FT.(AMReX.prob_lo(fluid.grid, lev))
+    dx = _FT.(AMReX.cell_size(fluid.grid, lev))
+    gbridge = _gpu_bridge(_FT, bridge)
     nspec = length(pic.species)
 
     _with_ext_stream() do
@@ -788,9 +802,9 @@ function _gpu_inject_hybrid_to_fluid!(
                 _inject_hybrid_single_kernel!, backend, d_u,
                 d_u.entries, d_cs.entries, d_cb.entries, d_m.entries,
                 d_pe.entries, d_b0.entries, d_w.entries, d_b0tab.entries,
-                plo, dx, phys_dev, Eq, k_hi, avg_w, use_pe_eq, te, p0_e,
-                inv_rho0_e, gamma_e, alpha, bridge, has_fb0, use_tab_b0,
-                has_pic_b0, has_blend,
+                plo, dx, phys_dev, Eq, k_hi, _FT(avg_w), use_pe_eq,
+                _FT(te), _FT(p0_e), _FT(inv_rho0_e), _FT(gamma_e), _FT(alpha), gbridge,
+                has_fb0, use_tab_b0, has_pic_b0, has_blend,
             )
         else
             sp_entries = ntuple(s -> _get_desc(pic.node_plasma[s][lev + 1]).entries, nspec)
@@ -799,9 +813,9 @@ function _gpu_inject_hybrid_to_fluid!(
                 _inject_hybrid_multi_kernel!, backend, d_u,
                 d_u.entries, d_cs.entries, d_cb.entries, sp_entries, sp_neut,
                 d_pe.entries, d_b0.entries, d_w.entries, d_b0tab.entries,
-                plo, dx, phys_dev, Eq, k_hi, avg_w, use_pe_eq, te, p0_e,
-                inv_rho0_e, gamma_e, alpha, bridge, has_fb0, use_tab_b0,
-                has_pic_b0, has_blend,
+                plo, dx, phys_dev, Eq, k_hi, _FT(avg_w), use_pe_eq,
+                _FT(te), _FT(p0_e), _FT(inv_rho0_e), _FT(gamma_e), _FT(alpha), gbridge,
+                has_fb0, use_tab_b0, has_pic_b0, has_blend,
             )
         end
     end
@@ -857,17 +871,17 @@ end
         ic::Int,
         jc::Int,
         kc::Int,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::P,
         b0_tab_arr,
         ::Type{Eq},
-        bridge::UnitBridge,
-        t_frac::Float64,
+        bridge::_GpuBridge{FT},
+        t_frac::FT,
         has_snap::Bool,
         has_fb0::Bool,
         use_tab_b0::Bool,
-    )::NTuple{3, Float64} where {Eq, P}
+    )::NTuple{3, FT} where {Eq, P, FT <: AbstractFloat}
     if Eq <: MultiFluidEMEq
         _, _, _, ex, ey, ez = _multifluid_EM_cell(u0_arr, u1_arr, ic, jc, kc, t_frac, has_snap, Eq)
         return (ex * bridge.s_E, ey * bridge.s_E, ez * bridge.s_E)
@@ -893,21 +907,21 @@ end
         u0_entries,
         ns_entries,
         b0_tab_entries,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::P,
         ::Type{Eq},
-        bridge::UnitBridge,
-        t_frac::Float64,
+        bridge::_GpuBridge{FT},
+        t_frac::FT,
         has_snap::Bool,
         has_fb0::Bool,
         use_tab_b0::Bool,
         overwrite_all::Bool,
-        sponge_rate::Float64,
+        sponge_rate::FT,
         is_f2d::Bool,
         k_lo::Int,
         max_nz::Int,
-    ) where {Eq, P}
+    ) where {Eq, P, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(e_entries, I, J, K_fab, max_nz)
     e_e = e_entries[fab_idx]
@@ -930,10 +944,12 @@ end
             ux_lo, ux_hi = first(axes(u1_arr, 1)), last(axes(u1_arr, 1))
             uy_lo, uy_hi = first(axes(u1_arr, 2)), last(axes(u1_arr, 2))
             uz_lo, uz_hi = first(axes(u1_arr, 3)), last(axes(u1_arr, 3))
-            ex_s = 0.0
-            ey_s = 0.0
-            ez_s = 0.0
-            cnt = 0.0
+            z0 = zero(FT)
+            o1 = one(FT)
+            ex_s = z0
+            ey_s = z0
+            ez_s = z0
+            cnt = z0
             for dk in k_lo:0, dj in -1:0, di in -1:0
                 ic = clamp(i + di, ux_lo, ux_hi)
                 jc = clamp(j + dj, uy_lo, uy_hi)
@@ -945,18 +961,18 @@ end
                 ex_s += ex_c
                 ey_s += ey_c
                 ez_s += ez_c
-                cnt += 1.0
+                cnt += o1
             end
             inv_c = inv(cnt)
             te1 = ex_s * inv_c
             te2 = ey_s * inv_c
             te3 = ez_s * inv_c
-            use_sponge = !overwrite_all && sponge_rate > 0.0
+            use_sponge = !overwrite_all && sponge_rate > z0
             @inbounds if use_sponge && Bit.is_kinetic_buffer(nst)
-                om = 1.0 - sponge_rate
-                dst_E[i, j, k, 1] = om * dst_E[i, j, k, 1] + sponge_rate * te1
-                dst_E[i, j, k, 2] = om * dst_E[i, j, k, 2] + sponge_rate * te2
-                dst_E[i, j, k, 3] = om * dst_E[i, j, k, 3] + sponge_rate * te3
+                om = o1 - sponge_rate
+                dst_E[i, j, k, 1] = om * FT(dst_E[i, j, k, 1]) + sponge_rate * te1
+                dst_E[i, j, k, 2] = om * FT(dst_E[i, j, k, 2]) + sponge_rate * te2
+                dst_E[i, j, k, 3] = om * FT(dst_E[i, j, k, 3]) + sponge_rate * te3
             else
                 dst_E[i, j, k, 1] = te1
                 dst_E[i, j, k, 2] = te2
@@ -982,11 +998,11 @@ function _gpu_copy_fluid_E_to_node_mf!(
     src_u1 = fluid.state_new[lev + 1]
     src_u0 = has_snap ? snapshot.state_t0[lev + 1] : src_u1
     ns = pgrid.node_status[lev + 1]
-    plo = AMReX.prob_lo(fluid.grid, lev)
-    dx = AMReX.cell_size(fluid.grid, lev)
+    plo = _FT.(AMReX.prob_lo(fluid.grid, lev))
+    dx = _FT.(AMReX.cell_size(fluid.grid, lev))
     is_f2d = pgrid.is_fake_2d
     k_lo = is_f2d ? 0 : -1
-    sponge_rate = Float64(cfg.sponge_rate)
+    sponge_rate = _FT(cfg.sponge_rate)
 
     d_e = _get_desc(dst_E_mf)
     d_e.n_fabs == 0 && return nothing
@@ -1001,7 +1017,7 @@ function _gpu_copy_fluid_E_to_node_mf!(
         _launch_batched!(
             _copy_fluid_E_node_kernel!, backend, d_e,
             d_e.entries, d_u1.entries, d_u0.entries, d_ns.entries, d_b0tab.entries,
-            plo, dx, phys_dev, Eq, bridge, t_frac, has_snap, has_fb0, use_tab_b0,
+            plo, dx, phys_dev, Eq, _gpu_bridge(_FT, bridge), _FT(t_frac), has_snap, has_fb0, use_tab_b0,
             overwrite_all, sponge_rate, is_f2d, k_lo,
         )
         AMReX.fill_boundary!(dst_E_mf, geom)
@@ -1040,24 +1056,24 @@ end
         u1_entries,
         u0_entries,
         ::Type{Eq},
-        dx::NTuple{3, Float64},
-        m_frac::Float64,
-        p_frac::Float64,
-        en_scale::Float64,
-        drift_sign::Float64,
-        ion_frac::Float64,
-        elec_frac::Float64,
+        dx::NTuple{3, FT},
+        m_frac::FT,
+        p_frac::FT,
+        en_scale::FT,
+        drift_sign::FT,
+        ion_frac::FT,
+        elec_frac::FT,
         is_ion::Bool,
-        s_rho::Float64,
-        s_v::Float64,
-        s_P::Float64,
-        s_B::Float64,
-        te_ti::Float64,
-        t_frac::Float64,
+        s_rho::FT,
+        s_v::FT,
+        s_P::FT,
+        s_B::FT,
+        te_ti::FT,
+        t_frac::FT,
         has_snap::Bool,
         is_f2d::Bool,
         max_nz::Int,
-    ) where {Eq}
+    ) where {Eq, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(r_entries, I, J, K_fab, max_nz)
     e_r = r_entries[fab_idx]
@@ -1079,11 +1095,13 @@ end
         uy_lo, uy_hi = first(axes(u1_arr, 2)), last(axes(u1_arr, 2))
         uz_lo, uz_hi = first(axes(u1_arr, 3)), last(axes(u1_arr, 3))
 
+        z0 = zero(FT)
+        rmin = FT(1.0e-30)
         rho, ux, uy, uz, _, _, _, p, pe_mhd = _mhd_bulk_state(
             u0_arr, u1_arr, i, j, k, t_frac, has_snap, Eq,
         )
-        rho_tot_p = max(1.0e-30, rho * s_rho)
-        rho_s = max(1.0e-30, m_frac * rho_tot_p)
+        rho_tot_p = max(rmin, rho * s_rho)
+        rho_s = max(rmin, m_frac * rho_tot_p)
 
         ip = min(i + 1, ux_hi)
         im = max(i - 1, ux_lo)
@@ -1091,19 +1109,19 @@ end
         jm = max(j - 1, uy_lo)
         kp = is_f2d ? 0 : min(k + 1, uz_hi)
         km = is_f2d ? 0 : max(k - 1, uz_lo)
-        inv_dx_fd = ip > im ? inv((ip - im) * dx[1]) : 0.0
-        inv_dy_fd = jp > jm ? inv((jp - jm) * dx[2]) : 0.0
-        inv_dz_fd = (!is_f2d && kp > km) ? inv((kp - km) * dx[3]) : 0.0
+        inv_dx_fd = ip > im ? inv(FT(ip - im) * dx[1]) : z0
+        inv_dy_fd = jp > jm ? inv(FT(jp - jm) * dx[2]) : z0
+        inv_dz_fd = (!is_f2d && kp > km) ? inv(FT(kp - km) * dx[3]) : z0
 
         dbz_dy = (
             _mhd_val(u0_arr, u1_arr, i, jp, k, iBz(Eq), t_frac, has_snap) -
                 _mhd_val(u0_arr, u1_arr, i, jm, k, iBz(Eq), t_frac, has_snap)
         ) * s_B * inv_dy_fd
-        dby_dz = is_f2d ? 0.0 : (
+        dby_dz = is_f2d ? z0 : (
             _mhd_val(u0_arr, u1_arr, i, j, kp, iBy(Eq), t_frac, has_snap) -
                 _mhd_val(u0_arr, u1_arr, i, j, km, iBy(Eq), t_frac, has_snap)
         ) * s_B * inv_dz_fd
-        dbx_dz = is_f2d ? 0.0 : (
+        dbx_dz = is_f2d ? z0 : (
             _mhd_val(u0_arr, u1_arr, i, j, kp, iBx(Eq), t_frac, has_snap) -
                 _mhd_val(u0_arr, u1_arr, i, j, km, iBx(Eq), t_frac, has_snap)
         ) * s_B * inv_dz_fd
@@ -1120,17 +1138,17 @@ end
                 _mhd_val(u0_arr, u1_arr, i, jm, k, iBx(Eq), t_frac, has_snap)
         ) * s_B * inv_dy_fd
 
-        inv_fourpi = inv(4.0 * pi)
+        inv_fourpi = FT(inv(4.0 * pi))
         jx_p = (dbz_dy - dby_dz) * inv_fourpi
         jy_p = (dbx_dz - dbz_dx) * inv_fourpi
         jz_p = (dby_dx - dbx_dy) * inv_fourpi
 
         ene = en_scale * rho_tot_p
-        du_scale = (ene > 1.0e-30 && (ion_frac > 0.0 && elec_frac > 0.0)) ?
-            (drift_sign / ene) : 0.0
+        du_scale = (ene > rmin && (ion_frac > z0 && elec_frac > z0)) ?
+            (drift_sign / ene) : z0
         p_species = is_ion ? (_mhd_pi_value(p, Eq, te_ti) * s_P * p_frac) :
             (_mhd_pe_value(p, pe_mhd, Eq, te_ti) * s_P * p_frac)
-        vth = sqrt(max(0.0, p_species / rho_s))
+        vth = sqrt(max(z0, p_species / rho_s))
 
         @inbounds begin
             r_arr[i, j, k, 1] = rho_s
@@ -1171,7 +1189,7 @@ function _gpu_fill_fullpic_mhd_seed!(
         for lev in 0:(nlev - 1)
             src_u1 = fluid.state_new[lev + 1]
             src_u0 = has_snap ? snapshot.state_t0[lev + 1] : src_u1
-            dx = AMReX.cell_size(pgrid, lev)
+            dx = _FT.(AMReX.cell_size(pgrid, lev))
             d_r = _get_desc(state.seed_rho[lev + 1])
             d_r.n_fabs == 0 && continue
             d_u = _get_desc(state.seed_u[lev + 1])
@@ -1182,10 +1200,10 @@ function _gpu_fill_fullpic_mhd_seed!(
             _launch_batched!(
                 _fill_fullpic_mhd_seed_kernel!, backend, d_r,
                 d_r.entries, d_u.entries, d_uth.entries, d_u1.entries, d_u0.entries,
-                Eq, dx, m_frac, p_frac, en_scale, drift_sign,
-                state.ion_frac, state.elec_frac, is_ion,
-                bridge.s_rho, bridge.s_v, bridge.s_P, bridge.s_B,
-                cfg.Te_Ti_ratio, t_frac, has_snap, is_f2d,
+                Eq, dx, _FT(m_frac), _FT(p_frac), _FT(en_scale), _FT(drift_sign),
+                _FT(state.ion_frac), _FT(state.elec_frac), is_ion,
+                _FT(bridge.s_rho), _FT(bridge.s_v), _FT(bridge.s_P), _FT(bridge.s_B),
+                _FT(cfg.Te_Ti_ratio), _FT(t_frac), has_snap, is_f2d,
             )
         end
     end
@@ -1200,14 +1218,14 @@ end
         u0_entries,
         ::Type{Eq},
         f::Int,
-        m_frac::Float64,
-        s_rho::Float64,
-        s_v::Float64,
-        s_P::Float64,
-        t_frac::Float64,
+        m_frac::FT,
+        s_rho::FT,
+        s_v::FT,
+        s_P::FT,
+        t_frac::FT,
         has_snap::Bool,
         max_nz::Int,
-    ) where {Eq}
+    ) where {Eq, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(r_entries, I, J, K_fab, max_nz)
     e_r = r_entries[fab_idx]
@@ -1225,19 +1243,20 @@ end
         u1_arr = u1_entries[fab_idx].arr
         u0_arr = u0_entries[fab_idx].arr
 
+        z0 = zero(FT)
         rho, ux, uy, uz, pxx, pyy, pzz = _multifluid_species_prim(
             u0_arr, u1_arr, i, j, k, f, t_frac, has_snap, Eq,
         )
-        rho_s = max(1.0e-30, m_frac * rho * s_rho)
+        rho_s = max(FT(1.0e-30), m_frac * rho * s_rho)
         inv_r = inv(rho_s)
         @inbounds begin
             r_arr[i, j, k, 1] = rho_s
             u_arr[i, j, k, 1] = ux * s_v
             u_arr[i, j, k, 2] = uy * s_v
             u_arr[i, j, k, 3] = uz * s_v
-            uth_arr[i, j, k, 1] = sqrt(max(0.0, m_frac * pxx * s_P * inv_r))
-            uth_arr[i, j, k, 2] = sqrt(max(0.0, m_frac * pyy * s_P * inv_r))
-            uth_arr[i, j, k, 3] = sqrt(max(0.0, m_frac * pzz * s_P * inv_r))
+            uth_arr[i, j, k, 1] = sqrt(max(z0, m_frac * pxx * s_P * inv_r))
+            uth_arr[i, j, k, 2] = sqrt(max(z0, m_frac * pyy * s_P * inv_r))
+            uth_arr[i, j, k, 3] = sqrt(max(z0, m_frac * pzz * s_P * inv_r))
         end
     end
 end
@@ -1272,7 +1291,7 @@ function _gpu_fill_fullpic_multifluid_seed!(
             _launch_batched!(
                 _fill_fullpic_multifluid_seed_kernel!, backend, d_r,
                 d_r.entries, d_u.entries, d_uth.entries, d_u1.entries, d_u0.entries,
-                Eq, f, m_frac, bridge.s_rho, bridge.s_v, bridge.s_P, t_frac, has_snap,
+                Eq, f, _FT(m_frac), _FT(bridge.s_rho), _FT(bridge.s_v), _FT(bridge.s_P), _FT(t_frac), has_snap,
             )
         end
     end
@@ -1289,20 +1308,20 @@ end
         b0_entries,
         w_entries,
         b0_tab_entries,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::P,
         ::Type{Eq},
         k_hi::Int,
-        avg_w::Float64,
-        alpha::Float64,
-        bridge::UnitBridge,
+        avg_w::FT,
+        alpha::FT,
+        bridge::_GpuBridge{FT},
         has_fb0::Bool,
         use_tab_b0::Bool,
         has_pb0::Bool,
         has_blend::Bool,
         max_nz::Int,
-    ) where {NS, AM, Eq, P}
+    ) where {NS, AM, Eq, P, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(u_entries, I, J, K_fab, max_nz)
     e_u = u_entries[fab_idx]
@@ -1321,25 +1340,28 @@ end
         w_arr = w_entries[fab_idx].arr
         b0_tab_arr = b0_tab_entries[fab_idx].arr
 
+        z0 = zero(FT)
+        inv3 = inv(FT(3))
+        two = FT(2)
         @inbounds st = cs_arr[i, j, k, 1]
         if Bit.is_true_leaf(st) && Bit.is_kinetic_active(st)
-            rho_t = 0.0
-            mx_t = 0.0
-            my_t = 0.0
-            mz_t = 0.0
-            sxx = 0.0
-            syy = 0.0
-            szz = 0.0
-            sxy = 0.0
-            sxz = 0.0
-            syz = 0.0
-            pe_sum = 0.0
+            rho_t = z0
+            mx_t = z0
+            my_t = z0
+            mz_t = z0
+            sxx = z0
+            syy = z0
+            szz = z0
+            sxy = z0
+            sxz = z0
+            syz = z0
+            pe_sum = z0
             for s in 1:NS
                 sp_neutral[s] && continue
                 sp_m = sp_mom_entries[s][fab_idx].arr
                 rs, mxs, mys, mzs, pxxs, pyys, pzzs, pxys, pxzs, pyzs =
                     _pic_cell_moments_single(sp_m, i, j, k, k_hi, avg_w)
-                rs > 1.0e-20 || continue
+                rs > FT(1.0e-20) || continue
                 inv_rs = inv(rs)
                 rho_t += rs
                 mx_t += mxs
@@ -1352,48 +1374,48 @@ end
                 sxz += pxzs + mxs * mzs * inv_rs
                 syz += pyzs + mys * mzs * inv_rs
                 if sp_neg[s]
-                    pe_sum += (pxxs + pyys + pzzs) / 3.0
+                    pe_sum += (pxxs + pyys + pzzs) * inv3
                 end
             end
-            if rho_t > 1.0e-12
+            if rho_t > FT(1.0e-12)
                 inv_rt = inv(rho_t)
-                pxx_p = max(0.0, sxx - mx_t * mx_t * inv_rt)
-                pyy_p = max(0.0, syy - my_t * my_t * inv_rt)
-                pzz_p = max(0.0, szz - mz_t * mz_t * inv_rt)
+                pxx_p = max(z0, sxx - mx_t * mx_t * inv_rt)
+                pyy_p = max(z0, syy - my_t * my_t * inv_rt)
+                pzz_p = max(z0, szz - mz_t * mz_t * inv_rt)
                 pxy_p = sxy - mx_t * my_t * inv_rt
                 pxz_p = sxz - mx_t * mz_t * inv_rt
                 pyz_p = syz - my_t * mz_t * inv_rt
 
-                p_tot_p = (pxx_p + pyy_p + pzz_p) / 3.0
-                p_ion_or_tot = use_pe(Eq) ? max(0.0, p_tot_p - pe_sum) : p_tot_p
-                pe_p = use_pe(Eq) ? pe_sum : 0.0
+                p_tot_p = (pxx_p + pyy_p + pzz_p) * inv3
+                p_ion_or_tot = use_pe(Eq) ? max(z0, p_tot_p - pe_sum) : p_tot_p
+                pe_p = use_pe(Eq) ? pe_sum : z0
 
                 @inbounds begin
-                    b0p1 = has_pb0 ? b0_arr[i, j, k, 1] : 0.0
-                    b0p2 = has_pb0 ? b0_arr[i, j, k, 2] : 0.0
-                    b0p3 = has_pb0 ? b0_arr[i, j, k, 3] : 0.0
-                    bx_tot_p = pic_b[i, j, k, 1] + b0p1
-                    by_tot_p = pic_b[i, j, k, 2] + b0p2
-                    bz_tot_p = pic_b[i, j, k, 3] + b0p3
+                    b0p1 = has_pb0 ? FT(b0_arr[i, j, k, 1]) : z0
+                    b0p2 = has_pb0 ? FT(b0_arr[i, j, k, 2]) : z0
+                    b0p3 = has_pb0 ? FT(b0_arr[i, j, k, 3]) : z0
+                    bx_tot_p = FT(pic_b[i, j, k, 1]) + b0p1
+                    by_tot_p = FT(pic_b[i, j, k, 2]) + b0p2
+                    bz_tot_p = FT(pic_b[i, j, k, 3]) + b0p3
                 end
                 p_par_p = p_ion_or_tot
                 if use_aniso(Eq)
                     b2 = bx_tot_p * bx_tot_p + by_tot_p * by_tot_p + bz_tot_p * bz_tot_p
-                    if b2 > 1.0e-24
+                    if b2 > FT(1.0e-24)
                         inv_b2 = inv(b2)
                         p_par_p = (
                             bx_tot_p * bx_tot_p * pxx_p +
                                 by_tot_p * by_tot_p * pyy_p +
                                 bz_tot_p * bz_tot_p * pzz_p +
-                                2.0 * (bx_tot_p * by_tot_p * pxy_p + bx_tot_p * bz_tot_p * pxz_p + by_tot_p * bz_tot_p * pyz_p)
+                                two * (bx_tot_p * by_tot_p * pxy_p + bx_tot_p * bz_tot_p * pxz_p + by_tot_p * bz_tot_p * pyz_p)
                         ) * inv_b2
                     end
                 end
                 b0f = _eval_fluid_b0_dev(
                     has_fb0, use_tab_b0, phys_dev, b0_tab_arr, plo, dx, i, j, k,
                 )
-                @inbounds eff_alpha = has_blend ? alpha * w_arr[i, j, k, 1] : alpha
-                if eff_alpha > 0.0
+                @inbounds eff_alpha = has_blend ? alpha * FT(w_arr[i, j, k, 1]) : alpha
+                if eff_alpha > z0
                     inv_m = bridge.inv_rho * bridge.inv_v
                     _write_fluid_feedback_cell!(
                         u_arr, i, j, k,
@@ -1439,8 +1461,8 @@ function _gpu_inject_fullpic_mhd_to_fluid!(
     has_fb0, use_tab_b0, phys_dev, d_b0tab = _device_b0_args(fluid, lev, cB)
     _ = has_fluid_b0
     backend = KA.get_backend(d_u.entries)
-    plo = AMReX.prob_lo(fluid.grid, lev)
-    dx = AMReX.cell_size(fluid.grid, lev)
+    plo = _FT.(AMReX.prob_lo(fluid.grid, lev))
+    dx = _FT.(AMReX.cell_size(fluid.grid, lev))
     nspec = length(pic.species)
     sp_entries = ntuple(s -> _get_desc(pic.node_plasma[s][lev + 1]).entries, nspec)
     sp_neut = ntuple(s -> pic.species[s].config.is_neutral, nspec)
@@ -1451,7 +1473,7 @@ function _gpu_inject_fullpic_mhd_to_fluid!(
             _inject_fullpic_mhd_kernel!, backend, d_u,
             d_u.entries, d_cs.entries, d_cb.entries, sp_entries, sp_neut, sp_neg,
             d_b0.entries, d_w.entries, d_b0tab.entries,
-            plo, dx, phys_dev, Eq, k_hi, avg_w, alpha, bridge,
+            plo, dx, phys_dev, Eq, k_hi, _FT(avg_w), _FT(alpha), _gpu_bridge(_FT, bridge),
             has_fb0, use_tab_b0, has_pic_b0, has_blend,
         )
     end
@@ -1469,21 +1491,21 @@ end
         sp_mom_entries::NTuple{NS, AM},
         sp_s2f::NTuple{NS, Int},
         sp_neutral::NTuple{NS, Bool},
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::P,
         ::Type{Eq},
         nf::Int,
         k_hi::Int,
-        avg_w::Float64,
-        alpha::Float64,
-        bridge::UnitBridge,
+        avg_w::FT,
+        alpha::FT,
+        bridge::_GpuBridge{FT},
         has_fb0::Bool,
         use_tab_b0::Bool,
         has_pb0::Bool,
         has_blend::Bool,
         max_nz::Int,
-    ) where {NS, AM, Eq, P}
+    ) where {NS, AM, Eq, P, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(u_entries, I, J, K_fab, max_nz)
     e_u = u_entries[fab_idx]
@@ -1503,31 +1525,35 @@ end
         w_arr = w_entries[fab_idx].arr
         b0_tab_arr = b0_tab_entries[fab_idx].arr
 
+        z0 = zero(FT)
+        o1 = one(FT)
+        inv3 = inv(FT(3))
+        two = FT(2)
         @inbounds st = cs_arr[i, j, k, 1]
         if Bit.is_true_leaf(st) && Bit.is_kinetic_active(st)
-            @inbounds eff_alpha = has_blend ? alpha * w_arr[i, j, k, 1] : alpha
-            if eff_alpha > 0.0
-                om = 1.0 - eff_alpha
+            @inbounds eff_alpha = has_blend ? alpha * FT(w_arr[i, j, k, 1]) : alpha
+            if eff_alpha > z0
+                om = o1 - eff_alpha
                 @inbounds begin
-                    b0p1 = has_pb0 ? b0_arr[i, j, k, 1] : 0.0
-                    b0p2 = has_pb0 ? b0_arr[i, j, k, 2] : 0.0
-                    b0p3 = has_pb0 ? b0_arr[i, j, k, 3] : 0.0
-                    bx_p = pic_b[i, j, k, 1] + b0p1
-                    by_p = pic_b[i, j, k, 2] + b0p2
-                    bz_p = pic_b[i, j, k, 3] + b0p3
+                    b0p1 = has_pb0 ? FT(b0_arr[i, j, k, 1]) : z0
+                    b0p2 = has_pb0 ? FT(b0_arr[i, j, k, 2]) : z0
+                    b0p3 = has_pb0 ? FT(b0_arr[i, j, k, 3]) : z0
+                    bx_p = FT(pic_b[i, j, k, 1]) + b0p1
+                    by_p = FT(pic_b[i, j, k, 2]) + b0p2
+                    bz_p = FT(pic_b[i, j, k, 3]) + b0p3
                 end
                 b2 = bx_p * bx_p + by_p * by_p + bz_p * bz_p
                 b0f = _eval_fluid_b0_dev(
                     has_fb0, use_tab_b0, phys_dev, b0_tab_arr, plo, dx, i, j, k,
                 )
 
-                ex_s = 0.0
-                ey_s = 0.0
-                ez_s = 0.0
+                ex_s = z0
+                ey_s = z0
+                ez_s = z0
                 @inbounds for dk in 0:k_hi, dj in 0:1, di in 0:1
-                    ex_s += pic_e[i + di, j + dj, k + dk, 1]
-                    ey_s += pic_e[i + di, j + dj, k + dk, 2]
-                    ez_s += pic_e[i + di, j + dj, k + dk, 3]
+                    ex_s += FT(pic_e[i + di, j + dj, k + dk, 1])
+                    ey_s += FT(pic_e[i + di, j + dj, k + dk, 2])
+                    ez_s += FT(pic_e[i + di, j + dj, k + dk, 3])
                 end
 
                 inv_B = bridge.inv_B
@@ -1537,31 +1563,31 @@ end
                 inv_P = bridge.inv_P
 
                 @inbounds begin
-                    u_arr[i, j, k, iBx(Eq)] = om * u_arr[i, j, k, iBx(Eq)] + eff_alpha * (bx_p * inv_B - b0f[1])
-                    u_arr[i, j, k, iBy(Eq)] = om * u_arr[i, j, k, iBy(Eq)] + eff_alpha * (by_p * inv_B - b0f[2])
-                    u_arr[i, j, k, iBz(Eq)] = om * u_arr[i, j, k, iBz(Eq)] + eff_alpha * (bz_p * inv_B - b0f[3])
-                    u_arr[i, j, k, iEx(Eq)] = om * u_arr[i, j, k, iEx(Eq)] + eff_alpha * ((ex_s * avg_w) * inv_E)
-                    u_arr[i, j, k, iEy(Eq)] = om * u_arr[i, j, k, iEy(Eq)] + eff_alpha * ((ey_s * avg_w) * inv_E)
-                    u_arr[i, j, k, iEz(Eq)] = om * u_arr[i, j, k, iEz(Eq)] + eff_alpha * ((ez_s * avg_w) * inv_E)
+                    u_arr[i, j, k, iBx(Eq)] = om * FT(u_arr[i, j, k, iBx(Eq)]) + eff_alpha * (bx_p * inv_B - b0f[1])
+                    u_arr[i, j, k, iBy(Eq)] = om * FT(u_arr[i, j, k, iBy(Eq)]) + eff_alpha * (by_p * inv_B - b0f[2])
+                    u_arr[i, j, k, iBz(Eq)] = om * FT(u_arr[i, j, k, iBz(Eq)]) + eff_alpha * (bz_p * inv_B - b0f[3])
+                    u_arr[i, j, k, iEx(Eq)] = om * FT(u_arr[i, j, k, iEx(Eq)]) + eff_alpha * ((ex_s * avg_w) * inv_E)
+                    u_arr[i, j, k, iEy(Eq)] = om * FT(u_arr[i, j, k, iEy(Eq)]) + eff_alpha * ((ey_s * avg_w) * inv_E)
+                    u_arr[i, j, k, iEz(Eq)] = om * FT(u_arr[i, j, k, iEz(Eq)]) + eff_alpha * ((ez_s * avg_w) * inv_E)
                 end
 
                 for f in 1:nf
-                    rho_f = 0.0
-                    mx_f = 0.0
-                    my_f = 0.0
-                    mz_f = 0.0
-                    sxx = 0.0
-                    syy = 0.0
-                    szz = 0.0
-                    sxy = 0.0
-                    sxz = 0.0
-                    syz = 0.0
+                    rho_f = z0
+                    mx_f = z0
+                    my_f = z0
+                    mz_f = z0
+                    sxx = z0
+                    syy = z0
+                    szz = z0
+                    sxy = z0
+                    sxz = z0
+                    syz = z0
                     for s in 1:NS
                         (sp_s2f[s] == f && !sp_neutral[s]) || continue
                         sp_m = sp_mom_entries[s][fab_idx].arr
                         rs, mxs, mys, mzs, pxxs, pyys, pzzs, pxys, pxzs, pyzs =
                             _pic_cell_moments_single(sp_m, i, j, k, k_hi, avg_w)
-                        rs > 1.0e-20 || continue
+                        rs > FT(1.0e-20) || continue
                         inv_rs = inv(rs)
                         rho_f += rs
                         mx_f += mxs
@@ -1574,22 +1600,22 @@ end
                         sxz += pxzs + mxs * mzs * inv_rs
                         syz += pyzs + mys * mzs * inv_rs
                     end
-                    rho_f > 1.0e-12 || continue
+                    rho_f > FT(1.0e-12) || continue
                     inv_rf = inv(rho_f)
-                    pxx_p = max(0.0, sxx - mx_f * mx_f * inv_rf)
-                    pyy_p = max(0.0, syy - my_f * my_f * inv_rf)
-                    pzz_p = max(0.0, szz - mz_f * mz_f * inv_rf)
+                    pxx_p = max(z0, sxx - mx_f * mx_f * inv_rf)
+                    pyy_p = max(z0, syy - my_f * my_f * inv_rf)
+                    pzz_p = max(z0, szz - mz_f * mz_f * inv_rf)
                     pxy_p = sxy - mx_f * my_f * inv_rf
                     pxz_p = sxz - mx_f * mz_f * inv_rf
                     pyz_p = syz - my_f * mz_f * inv_rf
-                    p_par_p = (pxx_p + pyy_p + pzz_p) / 3.0
-                    if b2 > 1.0e-24
+                    p_par_p = (pxx_p + pyy_p + pzz_p) * inv3
+                    if b2 > FT(1.0e-24)
                         inv_b2 = inv(b2)
                         p_par_p = (
                             bx_p * bx_p * pxx_p +
                                 by_p * by_p * pyy_p +
                                 bz_p * bz_p * pzz_p +
-                                2.0 * (bx_p * by_p * pxy_p + bx_p * bz_p * pxz_p + by_p * bz_p * pyz_p)
+                                two * (bx_p * by_p * pxy_p + bx_p * bz_p * pxz_p + by_p * bz_p * pyz_p)
                         ) * inv_b2
                     end
                     _write_multifluid_species!(
@@ -1634,8 +1660,8 @@ function _gpu_inject_fullpic_multifluid_to_fluid!(
     has_fb0, use_tab_b0, phys_dev, d_b0tab = _device_b0_args(fluid, lev, cB)
     _ = has_fluid_b0
     backend = KA.get_backend(d_u.entries)
-    plo = AMReX.prob_lo(fluid.grid, lev)
-    dx = AMReX.cell_size(fluid.grid, lev)
+    plo = _FT.(AMReX.prob_lo(fluid.grid, lev))
+    dx = _FT.(AMReX.cell_size(fluid.grid, lev))
     nf = _multifluid_nf(Eq)
     nspec = length(pic.species)
     sp_entries = ntuple(s -> _get_desc(pic.node_plasma[s][lev + 1]).entries, nspec)
@@ -1648,7 +1674,7 @@ function _gpu_inject_fullpic_multifluid_to_fluid!(
             d_u.entries, d_cs.entries, d_cb.entries, d_b0.entries,
             d_ne.entries, d_w.entries, d_b0tab.entries,
             sp_entries, sp_s2f, sp_neut,
-            plo, dx, phys_dev, Eq, nf, k_hi, avg_w, alpha, bridge,
+            plo, dx, phys_dev, Eq, nf, k_hi, _FT(avg_w), _FT(alpha), _gpu_bridge(_FT, bridge),
             has_fb0, use_tab_b0, has_pic_b0, has_blend,
         )
     end

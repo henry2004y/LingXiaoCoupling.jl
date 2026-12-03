@@ -210,8 +210,8 @@ end
         cs_entries,
         pb0_entries,
         b0_tab_entries,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         phys_dev::P,
         ::Type{Eq},
         new_bit::Int,
@@ -219,11 +219,11 @@ end
         use_tab_b0::Bool,
         has_pb0::Bool,
         use_pe_eq::Bool,
-        s_B::Float64,
-        s_P::Float64,
-        te_ti::Float64,
+        s_B::FT,
+        s_P::FT,
+        te_ti::FT,
         max_nz::Int,
-    ) where {Eq, P}
+    ) where {Eq, P, FT <: AbstractFloat}
     I, J, K_fab = @index(Global, NTuple)
     fab_idx, i0, j0, k0 = _batched_cell_coords(cb_entries, I, J, K_fab, max_nz)
     e_cb = cb_entries[fab_idx]
@@ -242,9 +242,11 @@ end
         b0_arr = pb0_entries[fab_idx].arr
         b0_tab_arr = b0_tab_entries[fab_idx].arr
 
+        z0 = zero(FT)
+        o1 = one(FT)
         @inbounds st = cs_arr[i, j, k, 1]
         if Bit.check_bit(st, new_bit)
-            _, _, _, _, bx, by, bz, p, pe_mhd = _mhd_bulk_state(u_arr, u_arr, i, j, k, 1.0, false, Eq)
+            _, _, _, _, bx, by, bz, p, pe_mhd = _mhd_bulk_state(u_arr, u_arr, i, j, k, o1, false, Eq)
             b0f = _eval_fluid_b0_dev(
                 has_fb0, use_tab_b0, phys_dev, b0_tab_arr, plo, dx, i, j, k,
             )
@@ -252,9 +254,9 @@ end
             by += b0f[2]
             bz += b0f[3]
             @inbounds begin
-                b0p1 = has_pb0 ? b0_arr[i, j, k, 1] : 0.0
-                b0p2 = has_pb0 ? b0_arr[i, j, k, 2] : 0.0
-                b0p3 = has_pb0 ? b0_arr[i, j, k, 3] : 0.0
+                b0p1 = has_pb0 ? FT(b0_arr[i, j, k, 1]) : z0
+                b0p2 = has_pb0 ? FT(b0_arr[i, j, k, 2]) : z0
+                b0p3 = has_pb0 ? FT(b0_arr[i, j, k, 3]) : z0
                 b_arr[i, j, k, 1] = bx * s_B - b0p1
                 b_arr[i, j, k, 2] = by * s_B - b0p2
                 b_arr[i, j, k, 3] = bz * s_B - b0p3
@@ -274,10 +276,10 @@ function _gpu_sync_newly_activated_hybrid_fields!(
     )::Nothing where {Eq}
     nlev = n_levels(fluid.grid)
     has_pb0 = pic.b0 !== nothing
-    s_B = bridge.s_B
-    s_P = bridge.s_P
+    s_B = _FT(bridge.s_B)
+    s_P = _FT(bridge.s_P)
     use_pe_eq = pic.solver_cfg.use_electron_pressure_eq
-    te_ti = cfg.Te_Ti_ratio
+    te_ti = _FT(cfg.Te_Ti_ratio)
     new_bit = Int(LC._DYN_NEW_CELL_BIT)
 
     _with_ext_stream() do
@@ -287,8 +289,8 @@ function _gpu_sync_newly_activated_hybrid_fields!(
             cB = pic.center_B[lev + 1]
             cPe = pic.center_Pe_state[lev + 1]
             pb0 = has_pb0 ? pic.b0.center_B0[lev + 1] : cB
-            plo = AMReX.prob_lo(fluid.grid, lev)
-            dx = AMReX.cell_size(fluid.grid, lev)
+            plo = _FT.(AMReX.prob_lo(fluid.grid, lev))
+            dx = _FT.(AMReX.cell_size(fluid.grid, lev))
 
             d_cb = _get_desc(cB)
             d_cb.n_fabs == 0 && continue

@@ -1,5 +1,31 @@
 # GPU descriptor caching, stream serialization, and non-isbits B0 pre-tabulation
 
+const _FT = AMReX.AMREX_REAL_TYPE
+
+struct _GpuBridge{FT <: AbstractFloat}
+    s_t::FT
+    s_rho::FT
+    s_v::FT
+    s_P::FT
+    s_B::FT
+    s_E::FT
+    s_J::FT
+    inv_t::FT
+    inv_rho::FT
+    inv_v::FT
+    inv_P::FT
+    inv_B::FT
+    inv_E::FT
+    inv_J::FT
+end
+
+@inline function _gpu_bridge(::Type{FT}, b::UnitBridge)::_GpuBridge{FT} where {FT <: AbstractFloat}
+    return _GpuBridge{FT}(
+        FT(b.s_t), FT(b.s_rho), FT(b.s_v), FT(b.s_P), FT(b.s_B), FT(b.s_E), FT(b.s_J),
+        FT(b.inv_t), FT(b.inv_rho), FT(b.inv_v), FT(b.inv_P), FT(b.inv_B), FT(b.inv_E), FT(b.inv_J),
+    )
+end
+
 const _MF_DESC_CACHE = WeakKeyDict{Any, Any}()
 const _B0_MF_CACHE = WeakKeyDict{Any, Any}()
 const _IN_GPU_STREAM = Ref{Bool}(false)
@@ -45,7 +71,14 @@ function _gid_to_fab_map(mf)::Dict{Int, Int}
     return d
 end
 
-@inline _needs_tabulated_b0(phys)::Bool = has_b0(phys) && !isbitstype(typeof(phys))
+@inline function _needs_tabulated_b0(phys)::Bool
+    has_b0(phys) || return false
+    !isbitstype(typeof(phys)) && return true
+    if _FT !== Float64 && hasfield(typeof(phys), :b0_field) && getfield(phys, :b0_field) !== nothing
+        return true
+    end
+    return false
+end
 
 function _get_fluid_tabulated_b0_mf(fluid::FluidSolver, lev::Int)
     lvl_vec = get!(_B0_MF_CACHE, fluid) do
@@ -82,12 +115,12 @@ end
 function _device_b0_args(fluid::FluidSolver, lev::Int, fallback_mf)
     phys = fluid.phys
     if !has_b0(phys)
-        return (false, false, phys, _get_desc(fallback_mf))
+        return (false, false, LF._to_precision(_FT, phys), _get_desc(fallback_mf))
     elseif _needs_tabulated_b0(phys)
         tab_mf = _get_fluid_tabulated_b0_mf(fluid, lev)
         return (true, true, nothing, _get_desc(tab_mf))
     end
-    return (true, false, phys, _get_desc(fallback_mf))
+    return (true, false, LF._to_precision(_FT, phys), _get_desc(fallback_mf))
 end
 
 @inline function _eval_fluid_b0_dev(
@@ -95,23 +128,24 @@ end
         use_tab_b0::Bool,
         phys_dev::P,
         b0_tab_arr,
-        plo::NTuple{3, Float64},
-        dx::NTuple{3, Float64},
+        plo::NTuple{3, FT},
+        dx::NTuple{3, FT},
         i::Int,
         j::Int,
         k::Int,
-    )::NTuple{3, Float64} where {P}
+    )::NTuple{3, FT} where {P, FT <: AbstractFloat}
     if !has_fb0
-        return (0.0, 0.0, 0.0)
+        return (zero(FT), zero(FT), zero(FT))
     elseif use_tab_b0 || phys_dev === nothing
         @inbounds return (
-            Float64(b0_tab_arr[i, j, k, 1]),
-            Float64(b0_tab_arr[i, j, k, 2]),
-            Float64(b0_tab_arr[i, j, k, 3]),
+            FT(b0_tab_arr[i, j, k, 1]),
+            FT(b0_tab_arr[i, j, k, 2]),
+            FT(b0_tab_arr[i, j, k, 3]),
         )
     end
     xc, yc, zc = cell_center(plo, dx, i, j, k)
-    return eval_b0(phys_dev, xc, yc, zc)
+    b = eval_b0(phys_dev, xc, yc, zc)
+    return (FT(b[1]), FT(b[2]), FT(b[3]))
 end
 
 @inline function _batched_cell_coords(e, I::Int, J::Int, K_fab::Int, max_nz::Int)
