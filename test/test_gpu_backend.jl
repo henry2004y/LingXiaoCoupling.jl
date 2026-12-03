@@ -5,7 +5,7 @@ const MODE = get(ENV, "LXC_GPU_TEST_MODE", "gpu_verify")
 const REF_PATH = get(
     ENV,
     "LXC_GPU_REF_PATH",
-    "/home/hyzhou/.gemini/antigravity/brain/33aa4a99-ccd7-4475-a008-820d6868f109/scratch/phase5a_cpu_ref.jls",
+    joinpath(tempdir(), "lingxiao_coupling_gpu_ref.jls"),
 )
 const IS_GPU_MODE = (MODE == "gpu_verify")
 
